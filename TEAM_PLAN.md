@@ -1,6 +1,6 @@
 # mgit: Team Plan
 
-What each person builds. The full guide, [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md), has everything else: step-by-step instructions for every task (Part 7), exact command output (Part 6), test vectors (Part 8), and setup (Part 5). § numbers below point into it. For more complex alternatives, see [ADVANCED_OPTIONS.md](ADVANCED_OPTIONS.md).
+What each person builds. The full guide, [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md), has everything else: step-by-step instructions for every task (Part 7), exact command output (Part 6), test vectors (Part 8), and setup (Part 5). § numbers below point into it. More complex alternatives are listed in §4.6.
 
 | Role | Area | Name |
 |---|---|---|

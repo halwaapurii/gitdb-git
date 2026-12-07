@@ -2,7 +2,7 @@
 
 > A Git-style version-control system in C++17, console only, no third-party libraries, built by a team of 4.
 > **Design rule: simple, standard data structures and algorithms, implemented correctly, scaled by structure, and proven with measurements.**
-> This guide is the complete handbook. Everything needed to build, test, measure and explain the project is in here. The short checklist is [TEAM_PLAN.md](TEAM_PLAN.md). Optional advanced alternatives are in [ADVANCED_OPTIONS.md](ADVANCED_OPTIONS.md).
+> This guide is the complete handbook. Everything needed to build, test, measure and explain the project is in here. The short checklist is [TEAM_PLAN.md](TEAM_PLAN.md). Optional advanced alternatives are summarised in §4.6.
 
 | Part | Contents |
 |---|---|
@@ -522,29 +522,27 @@ src/
 tests/  bench/
 ```
 
-Dependency rule: `util ← object ← store ← {worktree, refs, diff} ← {history, merge} ← cli`. A lower layer never includes a higher one.
+Dependency rule: `util ← object ← store ← {worktree, refs, diff} ← history ← merge ← cli`. A lower layer never includes a higher one.
 
 ### 4.6 Advanced options (kept for the team to decide)
 
-The earlier, more advanced design is kept in full in [ADVANCED_OPTIONS.md](ADVANCED_OPTIONS.md), with its own work split in [TEAM_PLAN_ADVANCED.md](TEAM_PLAN_ADVANCED.md).
-
 Each simple choice below can be swapped for its advanced version independently, behind the same interface. Use the benchmark numbers to decide whether an upgrade is worth it.
 
-| Area | Simple (default, this guide) | Advanced option | Where (ADVANCED_OPTIONS.md) | Consider it when… |
-|---|---|---|---|---|
-| Object storage | Uncompressed `header + payload` | Huffman compression per object, codec byte, raw fallback | §2.4, §2.9 | Repo size matters, or you want another DSA component |
-| Object format | Text trees and commits | Binary trees (raw 32-byte hashes, NUL-terminated names) + generation numbers in commits | §2.3 | You want smaller trees and O(1) ancestry rejection |
-| Locking | One repo-wide lock directory | Per-file lock files + compare-and-swap ref updates + platform layer (`CreateFileW` / `O_EXCL`, `MoveFileExW`) | §2.5 | You need finer-grained concurrency |
-| Index | Text file, stat cache, simple racy rule | Binary format with checksum, racy-entry smudging, conflict flags | §2.6 | The index load time shows up in the bench at 50k+ files |
-| Ignore rules | `*`, `?`, trailing `/`, two-pointer matcher | `**`, `!` negation, anchors; memoized DP matcher | §2.7 | You need full gitignore syntax |
-| Status | HEAD flattened into a hash map | 3-way merge-join of sorted sequences | §2.7 | You want lower memory / a single linear pass |
-| Log | Priority queue by date | Priority queue by (date, generation) | §2.8 | You add generation numbers |
-| Merge base | Two BFS passes + hash set | Paint-down LCA with flags and a generation heap; handles criss-cross | §2.8 | Histories get deep or criss-cross |
-| Line diff | LCS DP + trim + cap (4M cells) | Myers O(ND) with O(D²) trace, optional linear-space variant | §2.9 | `diff` is too slow in the bench, or the cap triggers often |
-| Merge | Whole-file conflict markers | diff3 line-level merge, binary and file-mode rules | §2.9 | Whole-file conflicts are too coarse in practice |
-| Checkout safety | Refuse if any tracked change | Refuse only if an *affected* path is dirty | §2.8 | Users find the strict rule annoying |
-| Reset | `--soft`, `--hard` | Adds `--mixed` | §2.8 | Needed |
-| GC | Simple mark-and-sweep, 10-minute grace | Same, plus a configurable grace period, reflog roots and generation checks in fsck | §2.9 | Needed |
+| Area | Simple (default, this guide) | Advanced option | Consider it when… |
+|---|---|---|---|
+| Object storage | Uncompressed `header + payload` | Huffman compression per object, codec byte, raw fallback | Repo size matters, or you want another DSA component |
+| Object format | Text trees and commits | Binary trees (raw 32-byte hashes, NUL-terminated names) + generation numbers in commits | You want smaller trees and O(1) ancestry rejection |
+| Locking | One repo-wide lock directory | Per-file lock files + compare-and-swap ref updates + platform layer (`CreateFileW` / `O_EXCL`, `MoveFileExW`) | You need finer-grained concurrency |
+| Index | Text file, stat cache, simple racy rule | Binary format with checksum, racy-entry smudging, conflict flags | The index load time shows up in the bench at 50k+ files |
+| Ignore rules | `*`, `?`, trailing `/`, two-pointer matcher | `**`, `!` negation, anchors; memoized DP matcher | You need full gitignore syntax |
+| Status | HEAD flattened into a hash map | 3-way merge-join of sorted sequences | You want lower memory / a single linear pass |
+| Log | Priority queue by date | Priority queue by (date, generation) | You add generation numbers |
+| Merge base | Two BFS passes + hash set | Paint-down LCA with flags and a generation heap; handles criss-cross | Histories get deep or criss-cross |
+| Line diff | LCS DP + trim + cap (4M cells) | Myers O(ND) with O(D²) trace, optional linear-space variant | `diff` is too slow in the bench, or the cap triggers often |
+| Merge | Whole-file conflict markers | diff3 line-level merge, binary and file-mode rules | Whole-file conflicts are too coarse in practice |
+| Checkout safety | Refuse if any tracked change | Refuse only if an *affected* path is dirty | Users find the strict rule annoying |
+| Reset | `--soft`, `--hard` | Adds `--mixed` | Needed |
+| GC | Simple mark-and-sweep, 10-minute grace | Same, plus a configurable grace period, reflog roots and generation checks in fsck | Needed |
 
 Not planned in either design: packfiles / delta storage, rename detection, multi-threading.
 
@@ -800,7 +798,7 @@ Step-by-step build instructions for every task in [TEAM_PLAN.md](TEAM_PLAN.md). 
 
 Every function one role calls in another role's code is declared below or in §7.1. If two parts of this guide disagree: **Part 6 wins for anything printed, §7.0/§7.1 win for signatures**, and Part 2 explains the why. Anything not listed here is private to its owner and may change freely.
 
-**Layering (who may include whom):** `util` ← `object` ← `store` ← `refs` / `worktree` ← `history` / `diff` ← `merge` ← `cli`. A lower layer never includes a higher one. `store/tree_diff` (C) lives in `store/` so that `worktree` (status) and `diff` can use it.
+**Layering (who may include whom, same as §4.5):** `util` ← `object` ← `store` ← {`worktree`, `refs`, `diff`} ← `history` ← `merge` ← `cli`. A lower layer never includes a higher one. `store/tree_diff` (C) lives in `store/` so that `worktree` (status) and `diff` can use it.
 
 ```cpp
 // worktree/scanner.hpp, worktree/ignore.hpp (B)

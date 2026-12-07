@@ -117,9 +117,5 @@ Reads commands line by line from `stdin` (prints an interactive prompt only when
 
 | Document | Purpose |
 |---|---|
-| [TEAM_PLAN.md](TEAM_PLAN.md) | **Default:** per-person build instructions (simple design) |
-| [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) | **Default:** technical guide, comparison, measurement plan |
-| [ADVANCED_OPTIONS.md](ADVANCED_OPTIONS.md) | Secondary: advanced alternatives (Huffman, Myers, paint-down LCA, diff3, ...) |
-| [TEAM_PLAN_ADVANCED.md](TEAM_PLAN_ADVANCED.md) | Secondary: work split for the advanced design |
-
-PDF versions of each are alongside.
+| [TEAM_PLAN.md](TEAM_PLAN.md) / [PDF](TEAM_PLAN.pdf) | Checklist: who builds what, hand-offs, milestones |
+| [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) / [PDF](CPP_GIT_PLAN.pdf) | Full handbook: design, exact output, per-task instructions, test vectors, advanced options (§4.6) |
