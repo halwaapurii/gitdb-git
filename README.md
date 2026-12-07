@@ -112,3 +112,7 @@ Reads commands line by line from `stdin` (prints an interactive prompt only when
 - **`log` and `diff` re-read full trees**: `logHistory()` walks the commit chain and `Main` calls `diffCommits(parentHash, hash)` per entry, re-reading commit and tree objects from disk on each call.
 - **Rollback commit author hardcoded to `"gitdb"`**: `Repository.rollback` creates the rollback `Commit` with author `"gitdb"` regardless of the session author.
 - **Reverting a dirty edit back to HEAD state stays dirty**: `remove` or `put` sets `dirty = true` even if the resulting `workingSet` equals HEAD's tree (while `commit` still rejects it with `"Nothing to commit"`).
+
+## Next: C++ rewrite plan
+
+See [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) for the audit of this layer, the design of the new scalable C++ VCS (`mgit`), a side-by-side comparison, and the 4-member work split.
