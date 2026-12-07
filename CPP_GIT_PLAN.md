@@ -1,27 +1,26 @@
-# mgit: Plan for a Scalable Version-Control System in C++
+# mgit: Technical Guide
 
-> Data Structures & Algorithms project for a team of 4. The plan covers a console-only Git-style VCS written in C++17.
-> The reference is the version-control layer of **GitDB** (Java). It is used only for comparison; mgit is a new design.
-> The plain-language team plan is in [TEAM_PLAN.md](TEAM_PLAN.md).
-> This document has four parts:
+> A Git-style version-control system in C++17, console only, no third-party libraries, built by a team of 4.
+> **Design rule: simple, standard data structures and algorithms, implemented correctly, scaled by structure, and proven with measurements.** Fancy algorithms are used only where a simple one demonstrably fails.
+> The per-person work instructions are in [TEAM_PLAN.md](TEAM_PLAN.md).
 >
-> 1. How GitDB's git works, with an audit.
-> 2. The design of the new `mgit` and the reasoning behind every data structure and algorithm choice.
-> 3. A side-by-side comparison of the two.
-> 4. An equal programming work split for 4 members.
+> 1. How GitDB's git works (the reference), with an audit.
+> 2. The design of mgit and why each choice was made.
+> 3. A side-by-side comparison.
+> 4. Measurement: how we prove performance.
 
 ---
 
-## 0. Guiding principles
+## 0. Principles
 
-| Priority | What it means in practice |
+| Priority | In practice |
 |---|---|
-| **Scalability** | Each operation costs time in proportion to *what changed*, not to the repo size. Nested Merkle trees, a stat-cached index and generation numbers make that possible. |
-| **Correctness under edge cases** | Every write is crash-safe (temp file + rename), every read is integrity-checked, and every input is validated at the boundary. Section 2.11 lists the edge cases. |
-| **Justified choices** | Every structure and algorithm in section 2 comes with the alternatives that were rejected and why. |
-| **Year-2 implementable** | Only textbook structures and algorithms: hash maps, heaps, sorted vectors, binary search, BFS/DFS, DP, Huffman, LRU, and Myers diff. No zlib, no packfiles, no third-party libraries. |
-| **Console-first, AI-agent friendly** | No UI, no pager, no prompts, no colours. Output is deterministic, there is a `--porcelain` machine format, errors go to stderr, and exit codes are documented. |
-| **Clean code** | One class per `.hpp/.cpp` pair. Layers depend only downwards. RAII, no raw `new`/`delete`, and the build is warning-free with `-Wall -Wextra -Wpedantic` (or `/W4`). |
+| **Simple and correct first** | Use hash maps, sorted vectors, binary search, BFS/DFS, recursion and one DP table. Every algorithm can be explained on a whiteboard in 2 minutes. |
+| **Scalable by structure** | Scale comes from *how data is laid out*, not clever algorithms: nested trees reuse unchanged folders, a stat cache skips unchanged files, and fan-out directories keep lookups cheap. |
+| **Measurable** | Every command can print counters and timings (`--stats`). A benchmark tool generates repos of 1k, 10k and 50k files, and the scalability claims are written as **counter targets** that hold on any machine. |
+| **Never corrupt data** | Write to a temp file and then rename it, verify every object's hash on read, hold one repo lock for every mutating command, and write the ref last. |
+| **Terminal and agent friendly** | Deterministic output, no prompts, no colours, errors on stderr, documented exit codes. |
+| **Clean code** | One class per `.hpp/.cpp`, RAII, no raw `new`/`delete`, zero warnings, sanitizers clean. |
 
 ---
 
@@ -114,579 +113,425 @@ The working set is never saved on its own. Uncommitted values are lost when the 
 
 ---
 
-## Part 2: Design of `mgit` (C++17)
+---
 
-### 2.1 Feature scope
+## Part 2: Design of mgit
 
-| Tier | Commands |
+### 2.1 Commands
+
+| Group | Commands |
 |---|---|
-| **Core (must)** | `init`, `add <paths…>`, `rm <paths…>`, `status`, `commit -m`, `log [-n N] [--oneline]`, `branch [name] [-d name]`, `checkout <branch\|hash>`, `diff [--cached] [<a> <b>]`, `merge <branch>`, `merge --abort`, `reset [--soft\|--mixed\|--hard] <commit>` |
-| **Plumbing (must, for testing and agents)** | `hash-object <file>`, `cat-file -p\|-t <id>`, `write-tree`, `rev-parse <name>`, `fsck`, `gc [--dry-run]` |
-| **Stretch** | `tag`, reflog, rename detection, multi-threaded hashing for `add .`, a cache-tree extension in the index, linear-space (middle-snake) Myers, patience/histogram diff |
+| Core | `init`, `add <paths>`, `rm [--cached] <paths>`, `status`, `commit -m <msg>`, `log [-n N]`, `branch [<name>] [-d <name>]`, `checkout <branch\|hash>`, `diff [--cached] [<a> <b>]`, `merge <branch>`, `merge --abort`, `reset (--soft\|--hard) <commit>` |
+| Tools | `hash-object [-w] <file>`, `cat-file <hash>`, `write-tree`, `fsck`, `gc [--prune]` |
+| Global flags | `-C <dir>` runs in another directory. `--stats` prints counters and timings to stderr after the command. |
 
-Global flags: `-C <dir>` and `--porcelain`.
-Environment overrides (used to make tests reproducible): `MGIT_AUTHOR_NAME`, `MGIT_AUTHOR_EMAIL`, `MGIT_DATE`.
+Exit codes: `0` success, `1` user error (bad input, nothing to commit, refused checkout), `2` merge conflict, `128` fatal (not a repo, corrupt object, I/O failure).
 
 ### 2.2 On-disk layout
 
 ```
-<worktree>/
-  .mgitignore                 glob patterns (optional)
-  .mgit/
-    HEAD                      "ref: refs/heads/main\n"   or   "<64-hex>\n"  (detached)
-    config                    key = value  (author.name, author.email)
-    index                     binary staging area (section 2.6)
-    refs/heads/<branch>       "<64-hex>\n"
-    refs/tags/<tag>           (stretch)
-    objects/ab/<62 hex>       one file per object: [codec:1][rawSize:8][payload]
-    MERGE_HEAD                present only during a conflicted merge
-    ORIG_HEAD                 previous HEAD before reset/merge (undo point)
-    *.lock                    transient lock files (section 2.5)
+.mgit/
+  HEAD                  "ref: refs/heads/main"  or  "<64-hex>"   (detached)
+  config                author.name=... / author.email=...
+  index                 text, one line per staged file (2.5)
+  lock/                 exists only while a mutating command runs (2.4)
+  refs/heads/<branch>   "<64-hex>"
+  objects/ab/<62-hex>   one file per object (2.3)
+  ORIG_HEAD             previous HEAD, saved by reset/merge
+  MERGE_HEAD            the other branch's commit during a conflicted merge
+  MERGE_CONFLICTS       conflicted paths, one per line
 ```
 
-### 2.3 Object model: a Merkle DAG
+All formats are plain text except blob contents. You can debug everything with `cat`.
 
-The object id is `SHA-256( "<type> <size>\0" + payload )`, computed on **uncompressed** canonical bytes. Changing the compression codec therefore never changes an id.
+### 2.3 Objects and the object store
 
-| Type | Payload format | Why this format |
-|---|---|---|
-| **blob** | raw file bytes | Byte-exact; works for binary files too. |
-| **tree** | Repeated `<mode-ascii> <name>\0<32 raw hash bytes>`, sorted by name, with directories compared as `name + "/"` | The NUL terminator makes any filename safe (filenames cannot contain NUL). Raw hash bytes halve the size compared with hex. The `"/"` sort rule makes tree order equal to index order, so trees and the index can be merge-joined in O(n). |
-| **commit** | Text lines: `tree <hex>`, `parent <hex>` (0..n lines), `author <name> <<email>> <epoch> <±hhmm>`, `generation <n>`, a blank line, then the message | Human-readable for `cat-file`. Supports **multiple parents** (merges). The `generation` field is explained below. |
+**Object id:** the SHA-256 of the full object file, written as 64 lowercase hex characters.
 
-Allowed modes are `100644` (file), `100755` (executable, POSIX only) and `040000` (tree). Symlinks are skipped with a warning (a documented decision).
+**Object file:** `"<type> <size>\0"` followed by the payload, **uncompressed**. The bytes on disk are exactly the bytes that are hashed, so verifying an object means re-hashing the file.
 
-The commit encoder **rejects** `\n`, `\r`, `<` and `>` in the author name or email, and an empty message. A forged header line therefore cannot be smuggled into a commit. `fsck` re-checks that each commit's stored `generation` equals `1 + max(parent generations)`.
-
-**Generation number.** `generation = 1 + max(parent generations)`, and a root commit has generation 1. It costs O(1) to compute at commit time, because the parents already exist, and it is derived deterministically, so storing it is safe.
-
-It enables **O(1) negative ancestry checks**: if `gen(a) > gen(b)`, then `a` cannot be an ancestor of `b`. It also lets the merge-base search stop early (section 2.8). Real Git computes the same number later, in a separate commit-graph file. Storing it in the commit is simpler for this project.
-
-**Why nested trees, not GitDB's flat map.** Changing one file at depth *d* writes 1 blob plus *d+1* small trees. Every unchanged subtree keeps its old hash and is shared. Storage per commit becomes O(changed × depth) instead of O(N).
-
-Equal subtree hashes also mean equal content, so tree diff, checkout and merge can **skip whole identical subtrees**, and status can too once the stretch cache-tree exists. That is what makes the system scale.
-
-### 2.4 Object store
-
-| Concern | Decision |
+| Type | Payload |
 |---|---|
-| Layout | Fan-out `objects/ab/<62 hex>`, as in GitDB. 256 directories keep each directory small (about 4k files per directory at 1M objects). |
-| Write | Stream the content into `objects/tmp-XXXX` while hashing it. If the object already exists, delete the temp file. Otherwise call `Platform::atomicReplace` to move the temp file onto its final path. Two writers racing with the same content both succeed, because the bytes are identical. A crash leaves only a stray temp file, never a truncated object. |
-| Read | Read and decompress, then **verify the hash**. A mismatch throws `CorruptObject(id)`. Objects are immutable, so a verified read is cached. |
-| Compression | Per-object **Huffman coding** (section 2.9) with a codec byte: `0` = raw, `1` = Huffman. The store falls back to raw when Huffman does not shrink the data, for example on already-compressed PNG/ZIP files. |
-| Cache | **LRU cache** of decoded objects, bounded by bytes (default 64 MB). Log, merge-base and tree diff re-read the same commits and trees heavily. |
-| Short ids | `resolvePrefix("ab12c")` lists only `objects/ab/`, so it costs O(N/256). It needs at least 4 hex characters. An ambiguous prefix is an error that lists the candidates. |
-| Large files | `putFile` uses a streaming SHA-256 and a two-pass Huffman (count frequencies with `uint64_t` counters, then encode). `readBlobTo(id, path)` decodes straight to disk. Memory stays constant regardless of file size. If the file changed between pass 1 and pass 2, pass 2's byte count or hash will not match, and the write is aborted. |
-| Interface | `IObjectStore` is an abstract class with two implementations: `FileObjectStore` and `MemoryObjectStore`. The in-memory one makes unit tests fast and lets all 4 members work in parallel from day 2. |
-| Platform layer | `util/Platform` (about 80 lines, using `#ifdef _WIN32`) provides `createExclusive(path)` (`CreateFileW(CREATE_NEW)` on Windows, `open(O_CREAT\|O_EXCL)` on POSIX) and `atomicReplace(src, dst)` (`MoveFileExW(MOVEFILE_REPLACE_EXISTING)` on Windows, `rename` on POSIX). Paths are converted with `std::filesystem::u8path` / `.u8string()`. **Do not rely on** `fopen("wx")`: MinGW's legacy `msvcrt` ignores `x`, and narrow Windows paths use the ANSI code page. **Do not rely on** `std::filesystem::rename` to replace an existing file: older MinGW libstdc++ fails with `EEXIST`. |
+| blob | Raw file bytes. |
+| tree | One line per entry: `<mode> <type> <64-hex>\t<name>\n`, sorted by name (byte order). `mode` is `100644`, `100755` or `040000`. |
+| commit | `tree <hex>`, then `parent <hex>` (zero or more lines), `author <name> <<email>>`, `date <unix-seconds> <±hhmm>`, a blank line, and the message. |
 
-### 2.5 Refs, HEAD and locking
+**Nested trees are the core scalability decision.** A directory is a tree, and a sub-directory is an entry pointing to another tree. Changing one file at depth *d* creates 1 new blob plus *d+1* new trees. Every other directory keeps its old hash and is **reused, not rewritten**. Two equal hashes mean the two subtrees are identical, so comparisons can skip them entirely.
 
-- **Lock-file protocol** (crash-safe and concurrency-safe):
-  1. `Platform::createExclusive("X.lock")`. If the lock already exists, fail with `LockHeld`, **printing the lock path** so a stale lock left by a crash can be deleted by hand.
-  2. Write and flush it, then **close the handle**. Windows cannot rename an open file.
-  3. Call `Platform::atomicReplace("X.lock", "X")`. Rename within a single directory is atomic on NTFS and POSIX filesystems. Then set `committed_ = true`.
-  4. The RAII `~LockFile()` deletes `X.lock` **only if `!committed_`**. After a successful rename, `X.lock` may already be a *new* lock owned by another process.
-- **Compare-and-swap ref updates.** `updateRef(name, newId, expectedOldId)` re-reads the ref under the lock and refuses if it changed. Concurrent commits can never silently overwrite each other. `commit` also holds `HEAD.lock` while it resolves and advances the current branch, so it cannot race a `checkout`.
-- **Order of writes in every command:** objects first, then index, then refs/HEAD **last**. A crash at any point leaves at most unreferenced objects (which `gc` cleans up), never a ref pointing to a missing object.
-- **Ref-name validation** (a subset of `git check-ref-format`). A name is rejected if it:
-  - is empty, or is exactly `@` or `HEAD`;
-  - starts with `-` or `.`;
-  - contains `..`, `//`, a control character, a space, or any of `~ ^ : ? * [ \`;
-  - ends with `/`, `.` or `.lock`.
+**Store operations:**
 
-  Branch creation also rejects a **case-insensitive collision** with an existing branch, because on Windows `Dev` and `dev` are the same file.
-- **Detached HEAD** is a first-class state, reached with `checkout <hash>`. When you leave a detached HEAD that has commits unreachable from any branch, mgit warns and prints their ids.
-
-### 2.6 Index (staging area)
-
-**Structure.** A `std::vector<IndexEntry>` **sorted by path**. Lookup is a binary search.
-
-```
-IndexEntry { std::string path; uint32 mode; uint64 size; int64 mtimeNs; ObjectId id; uint16 flags; }  // flags bit0 = conflicted
-File: "MGIX" | version u32 | count u32 | entries (big-endian, length-prefixed paths) | SHA-256 trailer of all preceding bytes
-```
-
-| Alternative | Verdict |
+| Operation | Behaviour |
 |---|---|
-| `std::map<string,Entry>` | Rejected: a pointer-heavy red-black tree with a node allocation per entry, poor cache locality, and nothing gained over a sorted vector for this access pattern. |
-| `std::unordered_map` | Rejected: unordered, so building trees or diffing against a tree would need a sort every time. |
-| **Sorted vector** | **Chosen.** It is contiguous (cache-friendly), O(log n) lookup, serializes in order, and **merge-joins in O(n)** against a flattened tree or a sorted directory scan. Bulk `add .` appends then sorts once (O(n log n)) instead of doing n O(n) inserts. |
-| B-tree on disk | Overkill: 100k entries take about 10 MB and fit in memory. |
+| `put` | Compute the id. If `objects/ab/<rest>` already exists, stop (dedup). Otherwise write `objects/tmp-<random>` and rename it into place (all temp files live directly in `objects/`, so `gc` can find and clean them). A crash leaves at most a stray temp file. |
+| `putFile` | Same, but streams the file in 64 KB chunks through SHA-256 into the temp file. Memory stays constant even for multi-GB files. The size is known up front from `file_size`. |
+| `get` | Read the file, **re-hash and compare with the name**, parse the header. A mismatch throws `CorruptObject`. |
+| `resolvePrefix` | A short hash (at least 4 characters) lists only `objects/ab/`. Two or more matches is an error. |
+| Cache | An LRU cache of parsed **trees and commits** (4,096 entries per cache, one for trees and one for commits). Blobs are not cached, because they can be large and are read once. |
 
-**Stat cache: the main scalability trick for `status`.** A file whose `(size, mtime)` matches its index entry is assumed unchanged and **is not re-hashed**. `status` on 50k unchanged files therefore costs 50k `stat` calls and no file reads.
+**Validation on parse:**
 
-**The "racy clean" edge case.** A file edited within the timestamp granularity of the moment it was staged keeps the same `(size, mtime)` pair. Two rules handle it:
+- Tree names must not be empty, `.`, `..` or `.mgit`, and must not contain `/`, `\`, tab, newline or NUL.
+- Entries must be strictly sorted, with no duplicates.
+- The author line must not contain `<`, `>` or a newline.
+- A malformed object throws `CorruptObject` and never crashes.
 
-- **On read:** if `entry.mtime >= index-file mtime`, re-hash the file.
-- **On `Index::save()`:** **smudge** every entry whose `mtime >= save time − granularity` by setting `size = UINT64_MAX`. A later save would otherwise hide an earlier racy edit, and smudging forces a content compare next time.
+### 2.4 Refs, HEAD and locking
 
-Store `mtime` as the raw `file_time_type::time_since_epoch()` count. Converting between C++17 `file_clock` and `system_clock` is not portable. The index also **rejects file/directory collisions**: `a` and `a/b` cannot both be present.
+- **Branch file:** `refs/heads/<name>` contains one hash.
+- **HEAD:** `ref: refs/heads/<name>` or a bare hash (detached).
+- **Writes:** temp file, then rename.
+- **Branch names use a whitelist,** which is simpler and safer than a blacklist:
+  - allowed characters are `[A-Za-z0-9._-]`, at most 100;
+  - a name must not start with `-` or `.`, contain `..` or end in `.lock`;
+  - a name is rejected if it matches an existing branch case-insensitively (Windows file names are case-insensitive).
+- **One repo lock.** Every command that changes anything creates the directory `.mgit/lock`. `std::filesystem::create_directory` is atomic and returns `false` if the directory already exists, which gives a portable exclusive lock. An RAII guard removes it.
+  - If the lock exists: "another mgit command is running (delete .mgit/lock if it crashed)", exit 1.
+  - Read-only commands (`status`, `log`, `diff`, `cat-file`) do not lock.
+- **Write order in every command:** objects, then index, then refs/HEAD **last**. A crash at any point leaves the old ref pointing to a complete old commit.
+- **Rename caveat:** older MinGW builds fail to rename onto an existing file. `replaceFile()` catches that error, removes the target and renames again. That small non-atomic window is documented.
 
-**write-tree (index → nested trees) in one O(n) pass using a stack.** The entries are sorted, so all files of a directory are contiguous. Non-root stack frames store their directory **with a trailing `/`**. Otherwise `foobar/x` would wrongly match the directory `foo`.
+### 2.5 Index (staging area)
+
+- **File format:** one line per staged file, sorted by path:
+
+  ```
+  <mode> <size> <mtime-ns> <64-hex>\t<path>
+  ```
+
+- **In memory:** a `std::vector<IndexEntry>` kept sorted by path. Lookup uses `std::lower_bound` (binary search, O(log n)). A batch `add` appends, sorts once and removes duplicates.
+- **Why a sorted vector:**
+  - it is cache-friendly;
+  - the file is written in order with no extra sort;
+  - directories are contiguous ranges, which write-tree needs (2.6).
+
+  `std::map` would allocate one node per file. `unordered_map` has no order, so every tree build would need a sort.
+- **Stat cache (the key to a fast `status`):**
+  - If a file's `size` and `mtime` equal the index entry, it is treated as unchanged **without reading it**.
+  - **Racy case:** a file edited in the same timestamp tick in which the index was written can look unchanged. Rule: if `entry.mtime >= mtime of the index file`, re-hash that file anyway.
+- **Paths:** stored relative, UTF-8, separated by `/`. A path is rejected if it contains tab, newline, `..`, or a `.mgit` component, or if it points outside the repo.
+- **Writes:** temp file, then rename, under the repo lock.
+
+### 2.6 Working tree, ignore rules, write-tree
+
+**Scanner:**
+
+- Walks the directory recursively with `std::filesystem::directory_iterator`, using its own recursion so it controls the order and the pruning.
+- Sorts each directory's children.
+- Skips `.mgit/` and symlinks (with a warning).
+- **Does not descend into ignored directories.** Skipping `build/` saves the whole subtree.
+
+**`.mgitignore`:**
+
+- One pattern per line. `#` starts a comment.
+- A pattern containing `/` matches the full path; otherwise it matches the file name.
+- A trailing `/` matches directories only.
+- Wildcards `*` (any run of characters except `/`) and `?` (one character).
+- **Matcher:** the classic two-pointer wildcard algorithm with backtracking to the last `*`. It is about 20 lines, and in practice linear.
+
+**write-tree (index → nested trees):** a recursive function over a contiguous range of the sorted index.
 
 ```
-stack = [ (dir="", entries=[]) ]
-for e in index (sorted):
-    while stack.top.dir != "" and not startsWith(e.path, stack.top.dir):   // dir like "src/util/"
-        pop frame, write its tree, add (040000, basename(frame.dir), treeId) to new top
-    push a frame for each missing intermediate directory of e.path
-    stack.top.entries += (mode, basename(e.path), e.id)
-pop and write everything down to the root  →  root tree id
+buildTree(entries[lo..hi), prefix):
+    for each group of entries sharing the next path component c:
+        if the group is a single file  → add (mode, blob, id, c)
+        else                           → id = buildTree(group, prefix + c + "/"); add (040000, tree, id, c)
+    serialize the entries (already sorted), store.put(tree) → return id
 ```
 
-Because writes are deduplicated, unchanged subtrees produce existing ids and cost no disk writes.
+Each entry is visited once per directory level, so the cost is O(n · depth). Because of dedup, unchanged directories produce existing ids and cost **no disk write**.
 
-### 2.7 Working tree, ignore rules and status
+### 2.7 status
 
-- **Scanner.** A manual DFS with `std::filesystem::directory_iterator`. `recursive_directory_iterator` is not used, because it is unordered and follows symlinks.
-  - Each directory's children are **sorted bytewise in the index order**.
-  - The type is checked with `symlink_status()` first, so symlinks are never followed.
-  - The `std::error_code` overloads are used, so an unreadable directory produces a warning instead of a crash.
-  - The scanner skips `.mgit/` and **prunes ignored directories** without descending into them (`build/`, `node_modules/`).
-  - As in Git, `!` cannot re-include a file inside an ignored directory. This keeps pruning valid.
-- **Ignore matcher** for `.mgitignore`:
-  - Supported syntax: `#` comments, `!` negation, a leading `/` to anchor, a trailing `/` for directory-only, and `*`, `?`, `**`.
-  - **Algorithm:** glob matching by DP over (pattern index, text index) with memoization, O(P·T). `*` stops at `/` and `**` crosses it.
-  - Rejected alternative: converting patterns to `std::regex`. It is slow, its behaviour varies between implementations, and it can backtrack exponentially.
-- **Status** is a **3-way merge-join** of three sorted sequences:
-  - **HEAD tree**, flattened by DFS in O(n) in the core version (the stretch cache-tree would let it skip identical subtrees);
-  - **index**;
-  - **working tree** scan.
+Three sources are compared:
 
-  One linear pass classifies each path as staged-new / staged-modified / staged-deleted / modified / deleted / untracked / conflicted. The cost is O(n + u) stat calls, where u is the number of untracked files, plus the bytes of stat-changed files.
-- **Paths.** Internally paths are UTF-8 `std::string` with `/` separators. Windows `\` is normalized on input so that hashes are identical on every OS.
-  - A path containing `..`, an empty component, or a `.mgit` component is rejected.
-  - Tree entry names `.`, `..`, or names containing `/`, `\` or NUL are rejected on parse. A malicious tree must never be able to write outside the worktree or into `.mgit/`, a real Git CVE class.
-  - On Windows, checkout also refuses names containing `:`, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension), and names ending in `.` or a space.
+- the HEAD tree, flattened into an `unordered_map<path, hash>` by DFS;
+- the index;
+- the scanned working tree.
 
-### 2.8 History: log, checkout, reset, merge-base
-
-**log.** Uses a **max-heap (`std::priority_queue`) keyed by (commit time, generation)**, plus an `unordered_set<ObjectId>` of visited commits.
-
-- Merges are handled correctly: both parents are explored, and a diamond-shaped history prints each commit once.
-- The cost is O(V log V) for V printed commits. `-n N` stops after N.
-- GitDB's first-parent chain walk is rejected because it cannot represent a DAG.
-
-**checkout `<branch|hash>`.** Applies only what changed between the two trees.
-
-1. Resolve the target: branch, then full hash, then unique short hash.
-2. Compute `diffTrees(HEAD tree, target tree)` recursively, skipping subtrees with equal hashes. The cost is O(changed × depth).
-3. **Safety check before touching anything:**
-   - Every path to be changed must be clean, meaning worktree = index = HEAD.
-   - No untracked file may be overwritten.
-
-   On failure, list the offending files and exit 1. Nothing is written.
-4. Apply deletions first (pruning empty directories), then writes. This order handles a file turning into a directory or the reverse.
-5. Update the index for the changed paths, then save it under `index.lock`.
-6. Write HEAD **last**.
-
-| Alternative | Verdict |
+| Comparison | Classification |
 |---|---|
-| Rewrite the whole worktree | Rejected: O(N) disk writes per checkout. |
-| GitDB's "block if anything is dirty" | Rejected as too coarse: Git allows checkout when the dirty files are unaffected, and so does mgit. |
+| HEAD vs index | Staged: new / modified / deleted |
+| index vs working tree | Unstaged: modified / deleted. The stat cache is checked first; the file is re-hashed only if size or mtime differ. |
+| working tree paths not in the index | Untracked |
+| paths listed in `MERGE_CONFLICTS` | Conflicted |
 
-**reset.**
+**Cost:** O(n) map lookups + one `stat` per file + reading only the files whose stat changed. With `--porcelain`, each line is `<XY>\t<path>`: X is the staged code, Y the unstaged code (`A`, `M`, `D`, `?`, `U`, or a space).
 
-| Mode | Effect |
+### 2.8 commit, log, branch
+
+**commit:**
+
+- **Refusals:**
+  - empty message;
+  - unresolved conflicts;
+  - nothing to commit: the new root tree hash equals HEAD's root tree hash and there is no `MERGE_HEAD` (a merge commit may have an unchanged tree). **This is an O(1) comparison thanks to the Merkle tree.**
+- **Parents:** HEAD, plus MERGE_HEAD if it exists (then delete it).
+- **Updates:** moves the current branch, or HEAD itself if detached.
+
+**log:**
+
+- A `std::priority_queue` of commits ordered by date (newest first), plus an `unordered_set` of visited hashes.
+- Start from HEAD. Pop a commit, print it, push its unvisited parents.
+- Merge histories print every commit exactly once, newest first.
+- `-n N` stops after N commits, so it reads only about N commits, **not the whole history**.
+
+**branch:**
+
+- create at HEAD;
+- list, sorted, with `*` marking the current branch;
+- `-d` deletes, but refuses to delete the current branch.
+
+### 2.9 Tree diff, checkout, reset
+
+**Tree diff:** a recursive comparison of two trees. Both entry lists are sorted, so it is a two-pointer merge.
+
+- Same name and same hash: **skip the whole subtree**.
+- Name on one side only: added or deleted.
+- Same name, different hash: if both are trees, recurse; if both are files, the file is modified; if one is a file and the other a tree, it is a delete of one side plus adds for every file of the other.
+- **Result:** a list of `(path, A|M|D, oldId, newId)`.
+- **Cost:** proportional to the changed paths times the depth, not to the repo size.
+
+**checkout `<branch|hash>`:**
+
+1. Resolve the target: branch name, then full hash, then unique short hash.
+2. **Refuse if any tracked file has uncommitted changes** (status shows staged or unstaged changes). Also refuse if an untracked file sits where the target has a file. Nothing is written before these checks pass.
+3. Compute `treeDiff(HEAD tree, target tree)`.
+4. Apply deletions first (and remove directories that become empty), then write added and modified files. This order handles a file becoming a directory and the reverse.
+5. Update the index entries for the changed paths, then save the index.
+6. Write HEAD **last**. A branch target gives `ref:`; a hash target gives a detached HEAD with a warning.
+
+**Cost:** proportional to the files that differ between the two commits.
+
+**reset:**
+
+- Save `ORIG_HEAD` first.
+- `--soft` moves the current branch only.
+- `--hard` forces the index and working tree to match the target (reusing checkout steps 3 to 5, without the refusal check), then moves the ref last.
+
+### 2.10 Line diff and the diff command
+
+**Algorithm:** the longest common subsequence (LCS) via a DP table, made scalable by trimming and a cap.
+
+1. **Split** both files into lines, and compute `std::hash` of each line once. Comparisons are then integer compares, and the strings are checked only when the hashes are equal.
+2. **Trim** the common prefix and suffix. Typical edits are local, so 10,000-line files with 5 edited lines leave a tiny middle section.
+3. **LCS table** on the remaining `n × m` lines:
+   - `dp[i][j] = a[i]==b[j] ? dp[i+1][j+1]+1 : max(dp[i+1][j], dp[i][j+1])`;
+   - stored in one `std::vector<uint32_t>` of size `(n+1)(m+1)`;
+   - backtrack to produce `keep`/`delete`/`insert` lines.
+4. **Cap:** if `n × m > 4,000,000` cells (16 MB), output the middle as "all deleted, then all inserted". The diff is still correct, just not minimal. `--stats` reports when the cap triggered.
+5. **Output:**
+   - unified hunks `@@ -a,b +c,d @@` with 3 lines of context, merging hunks closer than 6 lines;
+   - a NUL byte in the first 8 KB (8,192 bytes) prints `Binary files a/<path> and b/<path> differ`.
+
+**Diff modes:**
+
+| Command | Compares |
 |---|---|
-| `--soft` | Moves the branch ref only. |
-| `--mixed` (default) | Also resets the index to the target tree. |
-| `--hard` | Also updates the worktree, using the checkout machinery with force. |
+| `diff` | Working tree vs index |
+| `diff --cached` | Index vs HEAD |
+| `diff <a> <b>` | Two commits (tree diff, then a line diff per modified file) |
 
-Every reset saves `ORIG_HEAD` first, so it can be undone. GitDB's `ROLLBACK` ("new commit with an old tree") corresponds to `reset --hard <c>` and then `reset --soft ORIG_HEAD` and `commit`. It is documented as a recipe, not a separate command.
+**Why not Myers:** it is faster on large, very different files, but much harder to get right. With trimming and the cap, the DP is fast for real edits, and the benchmark (Part 4) measures it. Myers is an optional extension *only if* the numbers show the DP is too slow.
 
-**merge-base (lowest common ancestor in a DAG).** Uses the paint-down algorithm with a generation max-heap, the same algorithm as Git's:
+### 2.11 Merge
 
-```
-flags  : unordered_map<ObjectId, uint8_t>     // bits P1, P2, STALE (kept per commit, NOT inside heap tuples)
-active : count of queued commits that are not STALE   (O(1) loop test; no heap scan)
-flags[A] |= P1; flags[B] |= P2; push A, B
-while active > 0:
-    c = pop max (generation, id)  ;  skip if already processed
-    f = flags[c]
-    if (f & (P1|P2)) == (P1|P2) and !(f & STALE):  result += c;  f |= STALE   // STALE then flows to parents below
-    for p in parents(c):
-        if (flags[p] | f) != flags[p]:  flags[p] |= f;  push p                   // one hop at a time, not an eager ancestor walk
-result = candidates that are not ancestors of another candidate   // usually a no-op under strict generation order; kept for safety
-```
+**Merge base:** two BFS passes.
 
-- The cost is O((V+E) log V) over **only** the commits newer than the merge base. Generation order guarantees a descendant is popped before its ancestors.
-- Rejected alternative: a naive "collect all ancestors of A into a set, then BFS from B". It is O(entire history) and can return a non-lowest ancestor in criss-cross histories.
-- **Criss-cross histories** (more than one best base): mgit picks one base deterministically, the smallest id, and documents this. Git's "recursive/ort virtual base" is out of scope.
-- **is-ancestor(a, b)**: an O(1) rejection when `gen(a) > gen(b)`, otherwise a BFS from `b` that prunes commits with `gen < gen(a)`.
+1. BFS from our commit, collecting every ancestor into an `unordered_set`.
+2. BFS from their commit. The **first** commit found that is in the set is the merge base.
 
-### 2.9 Diff and merge algorithms
-
-**Line diff: Myers O((N+M)·D)**, Git's default.
-
-1. **Trim** the common prefix and suffix, O(min(N, M)) after O(bytes) line splitting. Most real edits are local, so this usually removes most of the input.
-2. **Intern lines.** An `unordered_map<string_view,int>` maps each distinct line to an int, so every comparison is O(1).
-3. **Greedy Myers.** For d = 0, 1, …, extend the furthest-reaching D-path on each diagonal k (array `V[k]`, offset by `max`).
-   - At each step, save **only the active diagonals `[-d, d]`**, which is 2d+1 ints, not a full-width copy of `V`. The trace memory is therefore Σ(2d+1) = **O(D²)**.
-   - Then **backtrack** to produce the edit script `Keep/Insert/Delete`.
-4. **Cap.** If D exceeds `D_cap` (default 2,000, about 4M ints or 16 MB of trace), emit a whole-block replacement **of the trimmed region only**. This is still a correct diff, just not minimal, and it bounds time and memory on pathological input.
-   - Stretch goal: the linear-space "middle snake" divide-and-conquer variant of Myers needs only O(N+M) memory and removes the cap.
-5. **Output.** Unified format with `@@ -a,b +c,d @@` hunks and 3 lines of context. **Binary detection:** a NUL byte in the first 8 KB prints `Binary files differ`.
-
-| Alternative | Verdict |
-|---|---|
-| LCS dynamic programming O(N·M) | Rejected: two 20k-line files need 400M cells, more than 1.6 GB. **Kept as a test oracle** for small random inputs. |
-| Patience / histogram diff | Rejected: they produce nicer hunks but add complexity. Possible stretch goal. |
-| Hunt–Szymanski | Rejected: it is fast when there are few matches and degrades badly otherwise. |
-
-**Three-way tree merge.** A recursive merge-join of the sorted entries of `base`, `ours` and `theirs`. Equal subtree hashes are skipped.
-
-| base | ours | theirs | result |
-|---|---|---|---|
-| X | X | X | X |
-| X | X | Y | Y (only theirs changed) |
-| X | Y | X | Y (only ours changed) |
-| X | Y | Y | Y (same change on both sides) |
-| X | Y | Z | **file-level merge** (diff3), which may conflict |
-| – | Y | – | Y (added in ours) |
-| – | – | Y | Y (added in theirs) |
-| – | Y | Y | Y (same file added on both sides) |
-| – | Y | Z | add/add, treated as diff3 with an empty base |
-| X | – | X | – (deleted in ours) |
-| X | X | – | – (deleted in theirs) |
-| X | – | – | – (deleted on both sides) |
-| X | – | Y | **modify/delete conflict** (keep Y in the worktree) |
-| X | Y | – | **modify/delete conflict** (keep Y in the worktree) |
-| dir | file | dir (unchanged subtree) | file (clean) |
-| dir | file | dir (modified subtree) | **file/directory conflict** |
-| – | dir | file | **file/directory add conflict** |
-
-- **Binary files** (a NUL byte in the first 8 KB): never insert text markers. Keep *ours* in the worktree, flag the entry and report `CONFLICT (binary)`.
-- **File mode** (`100644` vs `100755`): if only one side changed the mode, take that side's mode. If the two sides changed it differently, it is a conflict: keep ours and report it.
-
-**diff3 (file-level).** Run Myers twice (base→ours and base→theirs). Partition the base into alternating **stable sync regions**, where both sides match the base, and **unstable intervals** `[bᵢ, bᵢ₊₁)`. The intervals include empty ones (`bᵢ == bᵢ₊₁`) for pure insertions.
-
-- Between stable regions, if only one side changed, take that side.
-- If both sides made the same change, take it once.
-- Otherwise write `<<<<<<< ours` / `=======` / `>>>>>>> theirs` markers.
+The cost is O(commits + parent links). Limitation: in rare criss-cross histories this may not pick the "best" base. That is documented, not solved.
 
 **Merge flow:**
 
-- **Refuse** if the index or worktree is dirty. This is simpler and safer than Git's finer rule.
-- If the merge base equals the other commit: "Already up to date".
-- If the merge base equals HEAD: **fast-forward** (a checkout plus a ref update, with no new commit).
-- Otherwise run the 3-way merge:
-  - **Clean result:** write a 2-parent commit.
-  - **Conflicts:** write the markers to the worktree, flag the entries in the index, write `MERGE_HEAD`, and exit 2. The user edits the files, runs `add` (which clears the flag), then `commit`, which reads `MERGE_HEAD` and writes 2 parents.
-- `merge --abort` runs `reset --hard ORIG_HEAD` and deletes `MERGE_HEAD`.
-- `commit` refuses while any entry is flagged conflicted.
+1. **Refuse** if there are uncommitted changes.
+2. Compute the base.
+   - base == theirs: "Already up to date".
+   - base == ours: **fast-forward**, meaning a checkout of theirs plus moving our branch. No new commit.
+3. Otherwise, flatten the base, ours and theirs trees into `unordered_map<path, id>` and decide each path in their union:
 
-**Huffman object compression.** Count byte frequencies (`uint64_t`), build the tree with a **min-heap**, and convert it to **canonical codes**: sort by (length, symbol), so only 256 code lengths are stored in the header.
-
-Decoding uses canonical `firstCode[len]` / `count[len]` tables (33 entries each) plus the sorted symbol list, reading bit by bit. An 8–12-bit prefix table can be added as an optimization. Never use a flat 2³² table.
-
-| Edge case | Handling |
-|---|---|
-| Empty input | Stored raw. |
-| Only one distinct symbol | Assigned code length 1. |
-| Code length over 32 bits (pathological Fibonacci frequencies) | Falls back to raw. This is simpler than a length-limiting algorithm. |
-| Output not smaller than input | Stored raw. |
-
-| Alternative | Verdict |
-|---|---|
-| DEFLATE / zlib | Rejected: implementing LZ77 plus Huffman is too much, and linking zlib hides the DSA work. LZ77 can be stacked in front of Huffman later. |
-| Packfiles + delta compression | Rejected: the best storage density, but far beyond year 2. Listed as future work. |
-
-**GC and fsck (graph traversal).**
-
-- **Mark phase:** a DFS from every root: `refs/**`, `HEAD`, `ORIG_HEAD`, `MERGE_HEAD`, **and every index entry** (staged blobs are not referenced by any commit yet).
-- **Sweep phase:** delete unmarked loose objects, and stray `objects/tmp-*` files, older than a grace period (default 2 weeks, `--prune=now` to override). The grace period means a concurrent `add` that has just written a blob is never raced.
-- **The sweep is aborted** if the mark phase found any reachable object missing or corrupt. Never delete data while the repository is already damaged.
-- If the stretch reflog is implemented, its entries are roots too.
-- **fsck** uses the same traversal. It verifies every hash, reports missing links, dangling objects and malformed objects, and exits non-zero on any corruption.
-
-### 2.10 Data structure decision table
-
-| Need | Chosen | Rejected | Reason |
+| base | ours | theirs | Result |
 |---|---|---|---|
-| Object id | `std::array<uint8_t,32>` value type | `std::string` holding 64 hex chars | Half the memory, no heap allocation, fast `memcmp` compare. Its `std::hash` simply returns the first 8 bytes, because SHA output is already uniformly random. |
-| Object lookup on disk | 2-hex fan-out directories | One flat directory; a third-party storage library | Keeps directories small. A library would be a dependency and would hide the algorithm. |
-| Visited set (log, gc, LCA) | `std::unordered_set<ObjectId>` | `std::set` | O(1) average instead of O(log n). Order is not needed. |
-| Commit ordering | `std::priority_queue` (binary heap) | Sorting all commits | Lazy: `log -n 10` touches about 10 commits, not the whole history. |
-| Object cache | LRU = `std::list` + `unordered_map<id, list::iterator>` | Unbounded map; FIFO | O(1) get/put, bounded memory, and it keeps the hot commits and trees. |
-| Index / tree entries | Sorted `std::vector` | `std::map`, `unordered_map` | Cache locality, binary search, O(n) merge-joins (section 2.6). |
-| Line comparison | Interned `int` ids via `unordered_map<string_view,int>` | Comparing strings directly | Myers does O((N+M)·D) comparisons, which become O(1) each. |
-| Myers frontier | `std::vector<int>` indexed by k+max, with the per-d trace slices `[-d, d]` | `std::map<int,int>`; full-width V copies | Dense, contiguous diagonals. The trace memory is O(D²) instead of O((N+M)·D). |
-| Huffman | `priority_queue` of nodes, then canonical code table | Storing the tree in the header | Canonical codes need only 256 length bytes, and decoding is table-driven. |
-| Ignore matching | Memoized DP | `std::regex` | Linear-ish and predictable; no catastrophic backtracking. |
-| Paths | UTF-8 `std::string` with `/` | `std::filesystem::path` everywhere | Same bytes, and therefore the same hashes, on Windows and Linux. Converted to `path` only at the filesystem boundary. |
+| X | X | Y | take Y |
+| X | Y | X | keep Y |
+| X | Y | Y | keep Y |
+| X | Y | Z | **conflict** |
+| – | Y | – | keep Y |
+| – | – | Y | take Y |
+| – | Y | Y | keep Y |
+| – | Y | Z | **conflict** (add/add) |
+| X | – | X | deleted |
+| X | X | – | deleted |
+| X | – | – | deleted |
+| X | – | Y | **conflict** (delete/modify) |
+| X | Y | – | **conflict** (modify/delete) |
 
-### 2.11 Edge-case matrix (each must have a test)
+4. **Conflicted text file:** write the whole file as:
 
-| Area | Case | Required behaviour |
+   ```
+   <<<<<<< ours
+   (our version)
+   =======
+   (their version)
+   >>>>>>> theirs
+   ```
+
+   - **Binary file:** keep ours and report it.
+   - **Deleted side:** keep the remaining version and report it.
+5. **No conflicts:** write the merged tree and a commit with **two parents**.
+6. **Conflicts:** write `MERGE_HEAD`, `ORIG_HEAD` and `MERGE_CONFLICTS`, then exit 2. The user edits the files and runs `add` on each one (which removes it from `MERGE_CONFLICTS`), then `commit`.
+7. **`merge --abort`:** `reset --hard ORIG_HEAD`, then delete the `MERGE_*` files.
+
+**Why whole-file conflicts:** they are simple, always correct, and easy to test. Line-level merging (diff3) is an optional extension once everything else is done.
+
+### 2.12 fsck and gc
+
+**fsck:**
+
+- Re-hashes every object and parses it.
+- Checks that every tree entry, parent and ref points to an object that exists.
+- Exits 1 if anything is wrong.
+
+**gc:**
+
+- **Mark:** iterative DFS (with an explicit stack) from every root: all refs, HEAD, ORIG_HEAD, MERGE_HEAD **and every index entry**. Staged files are not in any commit yet, but must not be deleted.
+- **Report:** lists unreachable objects.
+- **`--prune`:** deletes them, plus leftover `tmp-*` files. Objects modified in the last 10 minutes are skipped, so an `add` running at the same time is never broken.
+- **Abort** if the mark phase finds a missing object.
+
+### 2.13 Edge cases that must have tests
+
+| Area | Case | Expected |
 |---|---|---|
-| Repo | Command run outside a repo; nested repo | Walk up parent directories to find `.mgit`; otherwise "not a mgit repository", exit 128. |
-| Repo | `init` in an existing repo | Do nothing, print a message, exit 0 (idempotent). |
-| Commit | Nothing staged / empty message / first commit / commit on detached HEAD | "nothing to commit" (exit 1) / refuse / root commit with gen 1 / allowed, with a warning on leaving. |
-| Files | Empty file, 0-byte blob | Valid. Its id is fixed and tested. |
-| Files | Binary file, NUL bytes, CRLF | Stored byte-exact, with **no line-ending conversion** (a documented decision). Diff says "Binary files differ". |
-| Files | Large file (more than 1 GB) | Hashing, compression and checkout (`putFile` / `readBlobTo`) stream it in 64 KB chunks with constant memory. |
-| Files | File modified while `add` is reading it | `putFile` pass 2 does not match pass 1 (size or hash), so the operation aborts with "file changed while reading". |
-| Files | Windows reserved name (`CON`, `aux.txt`) or `:` in a tree entry | Checkout on Windows refuses with a clear error. Other platforms check it out normally. |
-| Files | Empty directory | Not tracked, as in Git (a documented decision). |
-| Files | File becomes a directory or the reverse | Checkout deletes first and writes second. Merge reports a conflict. |
-| Files | Case-only rename on Windows/macOS | Detected through the case-insensitive path check, with a warning. |
-| Files | Symlink, special file | Skipped with a warning. |
-| Files | Unicode or space in the name; very long path | UTF-8 round-trip tests; Windows long-path note. |
-| Paths | `../x`, absolute path outside the repo, `.mgit/HEAD` | Rejected. |
-| Index | Two processes running `add` at once | The second fails cleanly on `index.lock`. |
-| Index | Stale `index.lock` left by a crash | `LockHeld` error naming the lock path. Delete it by hand. |
-| Index | Modified within the same second as `add` | Racy-clean re-hash. |
-| Index | Corrupt index (bad trailer) | "index corrupt", with a hint to run `reset --mixed`. |
-| Objects | Truncated or tampered object | Hash mismatch → `CorruptObject(id)`; `fsck` reports it. |
-| Objects | Ambiguous short hash | Error listing the candidates. |
-| Refs | Invalid or colliding branch name; deleting the current branch; checking out a non-existent ref | Refuse with a specific message, exit 1. |
-| Refs | Crash between writing objects and updating a ref | The ref still points to the old valid commit; orphans are removed by `gc`. |
-| Checkout | Dirty file affected; untracked file would be overwritten | Abort before writing anything, list the files. |
-| Merge | Up to date / fast-forward / clean / conflict / modify-delete / add-add / criss-cross | See section 2.9. Exit codes 0/0/0/2/2/2/0. |
-| GC | Staged-but-uncommitted blob; object younger than the grace period | Kept. |
-
-### 2.12 Complexity summary
-
-Notation: n = tracked files, u = untracked (not ignored) files, c = changed files, d = directory depth, W = directory width, L = commits walked.
-
-| Operation | mgit |
-|---|---|
-| `add` k files | O(bytes(k) + k log k + n) (sort the batch, merge it into the index, save the index) |
-| `status` | O(n + u) stat calls + O(n) HEAD flatten + O(bytes of stat-changed files) |
-| `commit` | O(n) to build trees from the index (O(c·d) with the stretch cache-tree). **Writes O(c·d) new tree objects**, each O(W) in size. |
-| `checkout` / `reset --hard` | Tree diff visits O(c·d) trees, i.e. O(c·d·W) entries (O(n) worst case), plus O(bytes(c)) file writes and O(n) index save |
-| `log -n L` | O(L log L) |
-| `merge-base` | O((V+E) log V) over commits newer than the base |
-| `diff` of a file | O(bytes + (N'+M')·D), with N' and M' the line counts after trimming |
-| Storage per commit | O(c·d) new objects |
-
-### 2.13 Error handling and the CLI contract
-
-- Internal layers throw typed exceptions derived from `mgit::Error`: `UserError`, `NotARepo`, `NotFound`, `CorruptObject`, `LockHeld` and `MergeConflict`.
-- **One catch boundary in `main()`** maps them to stderr messages and exit codes, the same "exceptions never escape the command boundary" rule that GitDB's console loop follows.
-- **Exit codes:**
-  - `0`: success.
-  - `1`: user or validation error, including `NotFound` and `LockHeld`.
-  - `2`: merge conflict.
-  - `128`: fatal (`NotARepo`, `CorruptObject`, I/O failure).
-- **Output rules:**
-  - Results go to stdout and diagnostics to stderr.
-  - Output is deterministic: sorted, with no timestamps unless asked for.
-  - `--porcelain` gives a stable, tab-separated format for `status`, `log`, `branch` and `diff --stat`.
-- There is no pager, no colour and no interactive prompt, so AI agents and scripts can drive mgit directly.
-
-```text
-$ mgit init && mgit add . && mgit commit -m "first"
-[main (root) 3f9a1c2] first
-$ mgit status --porcelain
-M	src/app.cpp
-?	notes.txt
-$ mgit merge feature ; echo $?
-CONFLICT (content): src/app.cpp
-2
-```
-
-### 2.14 Source layout
-
-```
-mgit/
-  CMakeLists.txt          C++17, -Wall -Wextra -Wpedantic -Werror (MSVC /W4 /WX), ASan+UBSan in Debug
-  src/
-    main.cpp              entry point and the single error boundary
-    cli/                  Command registry, ArgParser, per-command handlers   (B)
-    util/                 Error types, Platform (exclusive create, atomic replace, u8path), LockFile, Endian, Clock/Env   (A)
-    model/                Sha256, ObjectId, ObjectType, Blob/Tree/Commit codecs   (A)
-    store/                IObjectStore, FileObjectStore, MemoryObjectStore, Huffman, LruCache, Gc, Fsck   (A)
-    worktree/             Repo (discovery/init/config), Index, Scanner, IgnoreMatcher, WriteTree, Status   (B)
-    refs/                 RefStore, RefName (validation), Head   (C)
-    history/              CommitBuilder, Log, TreeDiff, Checkout, Reset   (C)
-    diff/                 LineInterner, Myers, UnifiedFormatter, DiffCommand   (D)
-    merge/                MergeBase, Merge3 (diff3), TreeMerge, MergeCommand   (D)
-  tests/
-    test_framework.hpp    about 60-line zero-dependency TEST_CASE/CHECK runner
-    unit/<module>_test.cpp
-    property/             randomized: Myers vs LCS oracle, Huffman round-trip, LCA vs brute force, write-tree round-trip
-    e2e/*.sh, *.ps1       golden-output CLI scenarios (MGIT_DATE fixes the hashes)
-  bench/mgit_bench.cpp    synthetic repo generator plus timings
-```
-
-**Dependency rule.** `util ← model ← store ← {worktree, refs, diff} ← {history, merge} ← cli ← main`. A lower layer never includes a higher one. GitDB follows the same rule: its object layer depends on nothing above it.
+| Repo | Command run outside a repo / from a sub-folder | Exit 128 / finds `.mgit` by walking up |
+| Repo | `init` twice | No-op message, exit 0 |
+| Repo | Two mutating commands at once | The second fails on `.mgit/lock` |
+| Files | Empty file, binary file, CRLF file | Stored byte-exact (no line-ending conversion) |
+| Files | File larger than RAM | `add` streams with constant memory |
+| Files | File ↔ directory swap between commits | Checkout deletes first, then writes |
+| Files | Empty directory; symlink | Not tracked; skipped with a warning |
+| Files | Unicode or space in a name | Round-trips correctly |
+| Paths | `../x`, `.mgit/HEAD`, a tab or newline in a name | Rejected |
+| Index | File edited within the same timestamp tick as `add` | Racy rule re-hashes it |
+| Objects | Truncated or tampered object | `CorruptObject` on read; `fsck` reports it |
+| Objects | Ambiguous short hash | Error listing the matches |
+| Commit | No changes; empty message; first commit; detached HEAD | Refused; refused; no parent; allowed with a warning |
+| Refs | Invalid name; case collision; delete the current branch; unknown branch | Refused, exit 1 |
+| Checkout | Dirty tracked file; untracked file in the way | Refused, nothing written |
+| Merge | Up to date; fast-forward; clean; each conflict row in 2.11; binary conflict; abort | As specified |
+| Crash | Killed between writing objects and writing the ref | Old ref still valid; `gc` reports the orphans |
 
 ---
 
 ## Part 3: GitDB's git vs mgit
 
-| Aspect | GitDB (Java) | mgit (C++) | Why it matters |
+| Aspect | GitDB | mgit | Why it matters |
 |---|---|---|---|
-| What is versioned | An in-memory key → value working set, lost on exit unless committed | Files in a working directory | Works on real projects. |
-| Hash | SHA-1, 40 hex | SHA-256, 64 hex, stored as 32 raw bytes | SHA-1 has had practical collisions since 2017. Implementing SHA-256 is about the same effort. |
-| Serialization | Java `writeUTF` (64 KB string limit) | Length header plus NUL-safe binary trees and text commits | No size limits, language-neutral. |
-| Tree | **Flat**, one tree holding all entries | **Nested Merkle trees** | Storage per commit O(N) → O(c·d). Identical subtrees are skipped everywhere. |
-| Compression | None | Huffman per object with a raw fallback | Smaller repo. A classic DSA component. |
-| Object write | `exists` check, then `CREATE_NEW`, no temp file | Temp file + atomic rename | Crash-safe. Concurrent same-content writes are harmless. |
-| Integrity | Verified on read | Verified on read, plus `fsck` over the whole repo | Corruption is detected and can be audited. |
-| Cache | None | Byte-bounded LRU | Log, merge and diff become several times faster on hot objects. |
-| Staging | None (commit snapshots everything) | Index: sorted vector, stat cache, racy-clean check | Partial commits; `status` without re-hashing. |
-| Refs | Truncate-and-write; memory mutated first | Lock file + rename + compare-and-swap; written **last** | No empty refs after a crash, no lost updates. |
-| Branch-name rules | Rejects only blank names and `/ \| : , \n` | Git-style rules plus a case-collision check | No Windows path breakage. |
-| Detached HEAD | Effectively unreachable | Supported, with a warning about orphan commits | Lets you inspect history safely. |
-| Commit parents | 1 | 0..n, plus a generation number | Merges, and O(1) ancestry rejection. |
-| Log | First-parent chain walk; formatter re-diffs every commit | Heap by time/generation plus a visited set | Correct on a DAG; lazy with `-n`. |
-| Diff | Key-set and hash compare between two branch tips | Myers line diff, unified hunks; worktree / index / commit modes | Real content diffs. |
-| Checkout | Branch only; blocked if anything is dirty; full reload; HEAD written first | Branch/hash/short hash; per-file safety check; applies only the changes; HEAD written last | O(c·d) instead of O(N); safe ordering. |
-| Undo | `ROLLBACK` = new commit with an old tree (discards uncommitted work silently) | `reset --soft/--mixed/--hard` plus `ORIG_HEAD` | Explicit and undoable. |
-| Merge | Not supported | LCA paint-down plus 3-way tree merge plus diff3 conflict markers | Branching becomes useful. |
-| GC | None (orphan blobs grow forever) | Mark-and-sweep with a grace period | Bounded storage. |
-| Concurrency | None | `index.lock` and ref locks | Safe with multiple processes or agents. |
-| Interface | Line-based console REPL (`put`, `commit`, …), errors printed as text | Git-style CLI with `--porcelain` and exit codes | Made for terminals, scripts and AI agents. |
+| What is versioned | In-memory key → value set, lost on exit unless committed | Real files in a folder | Usable on real projects |
+| Hash | SHA-1 (40 hex) | SHA-256 (64 hex) | SHA-1 has practical collisions |
+| Object format | Java `writeUTF` binary (64 KB string limit) | Plain text header + payload | No size limits, debuggable with `cat` |
+| Tree | One flat tree with all keys | Nested trees | Storage per commit: O(all keys) → O(changed × depth) |
+| Writes | Direct overwrite, no temp file | Temp file + rename, ref written last | Crash-safe |
+| Concurrency | None | One repo lock | Two commands cannot corrupt state |
+| Cache | None | LRU for trees and commits | Fewer disk reads in log, diff and merge |
+| Staging | None | Sorted index with stat cache | Partial commits; `status` without re-reading files |
+| "Dirty" check | Sticky flag, can get stuck | Computed from content | Always accurate |
+| Branch names | Rejects only a few characters | Whitelist + case-collision check | No broken ref files on Windows |
+| Detached HEAD | Only by editing files | `checkout <hash>` | Inspect old versions safely |
+| Commit parents | 1 | 1 or 2 | Merges |
+| Log | First-parent chain only | Priority queue + visited set | Correct with merges; `-n` stops early |
+| Diff | Which keys changed | Line diff (LCS + trimming), unified hunks | Real content diffs |
+| Checkout | Branch only; reloads everything | Branch or hash; writes only changed files | Cost follows the change, not repo size |
+| Undo | Rollback commit; discards uncommitted work silently | `reset --soft/--hard` + `ORIG_HEAD`; checkout refuses when dirty | Explicit, recoverable |
+| Merge | None | BFS merge base + 3-way per-file rules | Branches become useful |
+| GC / integrity | None / verify on read | `gc` + `fsck` | Bounded storage, auditable repo |
+| Measurement | None | `--stats` counters + benchmark tool | Performance is proven, not claimed |
 
 ---
 
-## Part 4: Work split (4 members, programming only)
+## Part 4: Measurement
 
-Each member owns **one vertical layer** end-to-end: its code, its unit and property tests, its benchmark scenario and its edge-case rows. Effort is balanced at **25 points each**. Points estimate difficulty, not lines of code.
+### 4.1 `--stats`
 
-### Sprint 0 (week 1, everyone): agree on the contracts first
+A single `Stats` struct of counters, plus a scoped `Timer`. With `--stats`, it prints to stderr after the command:
 
-Write all the **public headers** listed in section 2.14 together, with signatures, doc comments and the exceptions each function throws, before writing any `.cpp`. Each member also delivers one piece of the skeleton:
-
-| Member | Skeleton deliverable (1 pt each, included in the 25) |
-|---|---|
-| A | `CMakeLists.txt`, the `util/Error.hpp` hierarchy, and `MemoryObjectStore` (so everyone can test from day 2) |
-| B | `main.cpp` boundary, `ArgParser`, and command registry with stub commands |
-| C | `tests/test_framework.hpp` and the e2e script runner (golden-file compare) |
-| D | `bench/mgit_bench.cpp` harness (repo generator plus timer table) |
-
-**Contract sketch** (to be finalized in Sprint 0):
-
-```cpp
-// model/object_id.hpp (A)
-struct ObjectId { std::array<std::uint8_t,32> bytes{}; static ObjectId fromHex(std::string_view); std::string hex() const; };
-// store/object_store.hpp (A)
-class IObjectStore { public: virtual ~IObjectStore() = default;
-  virtual ObjectId put(ObjectType, std::string_view payload) = 0;          // dedupes; atomic
-  virtual ObjectId putFile(const std::filesystem::path&) = 0;              // streaming blob
-  virtual RawObject get(const ObjectId&) const = 0;                        // throws CorruptObject/NotFound
-  virtual void readBlobTo(const ObjectId&, const std::filesystem::path&) const = 0;  // streaming checkout
-  virtual bool contains(const ObjectId&) const = 0;
-  virtual ObjectId resolvePrefix(std::string_view hex) const = 0; };
-// worktree/index.hpp (B)
-class Index { public: static Index load(const Repo&); void save(const Repo&) const;
-  const IndexEntry* find(std::string_view path) const; void upsert(IndexEntry); bool remove(std::string_view);
-  const std::vector<IndexEntry>& entries() const; };
-ObjectId writeTree(const Index&, IObjectStore&);
-// refs/ref_store.hpp (C)
-class RefStore { public: Head head() const; std::optional<ObjectId> resolve(std::string_view rev) const;
-  void updateRef(std::string_view ref, ObjectId next, std::optional<ObjectId> expectedOld);   // CAS under lock
-  void setHead(Head); std::vector<std::pair<std::string,ObjectId>> branches() const; };
-// history/tree_diff.hpp (C)
-std::vector<TreeChange> diffTrees(const IObjectStore&, std::optional<ObjectId> a, std::optional<ObjectId> b);
-// diff/myers.hpp, merge/merge_base.hpp (D)
-std::vector<Edit> myersDiff(const std::vector<int>& a, const std::vector<int>& b, int dCap = 2000);
-std::optional<ObjectId> mergeBase(const IObjectStore&, ObjectId a, ObjectId b);
+```
+time_ms=42  objects_read=12  objects_written=4  bytes_hashed=8192
+cache_hits=30  cache_misses=12  files_stat=10000  files_rehashed=1  diff_cap_hits=0
 ```
 
-### Member A: Storage and hashing (object store)
+### 4.2 Counter targets
 
-| # | Task | Algorithms / data structures | Pts |
-|---|---|---|---|
-| A0 | Skeleton (see above) | n/a | 1 |
-| A1 | `Sha256`: streaming `update()`/`finish()`, NIST test vectors (`""`, `"abc"`, 1M×`a`) | Bit operations, message padding | 4 |
-| A2 | `ObjectId`, hex codec, and Blob/Tree/Commit **serialize + parse with validation** (tree-name rules, mode whitelist, sort order, author-field rules) | Byte parsing, sorting with the `/` rule | 4 |
-| A3 | `util/Platform` (exclusive create, atomic replace, u8path) + `util/LockFile` (RAII, `committed_` flag) + `FileObjectStore`: fan-out, temp file + rename, dedup, verify-on-read, `putFile`/`readBlobTo` streaming, `resolvePrefix` | Hashing, filesystem atomicity | 5 |
-| A4 | `Huffman`: frequency count, min-heap tree, canonical codes, bit writer/reader, canonical decode tables, raw fallback and its edge cases | **Min-heap, binary tree, greedy** | 5 |
-| A5 | `LruCache<ObjectId, Object>`, byte-bounded, wired into the store | **Hash map + doubly linked list** | 2 |
-| A6 | `hash-object` and `cat-file -t/-p` (week 3, useful for everyone's debugging); then `fsck` (verify every object, check generations, report dangling objects) and `gc` (mark-and-sweep, grace period, `--dry-run`, abort when damage is found) | **DFS reachability (graph traversal)** | 4 |
-| | **Tests:** SHA vectors; Huffman property round-trip on 10k random buffers (empty, 1 byte, 1 symbol, random, skewed); codec fuzz (truncated or bad input must throw, never crash); store crash simulation (stray temp file); LRU eviction order; gc keeps staged blobs and young objects. **Bench:** objects/sec for put/get, compression ratio on a source tree. | | **25** |
+Counter targets are the scalability claims. They do not depend on machine speed.
 
-### Member B: Working tree and staging
+| Scenario (10k files, depth 4) | Target |
+|---|---|
+| `status`, nothing changed | `files_rehashed == 0`, `objects_written == 0` |
+| `status`, 1 file edited | `files_rehashed == 1` |
+| `commit` after `add` of an edited `a/b/c/f.txt` | `objects_written == 5` (4 trees: root, `a`, `a/b`, `a/b/c` + 1 commit). The blob was written by `add`. |
+| `commit` with nothing changed | Refused, `objects_written == 0` |
+| `checkout` to a branch differing in 10 files | 10 files written; trees read only along changed paths |
+| `log -n 20` on 10k commits | `objects_read <= ~25` |
+| `diff` of a 20k-line file with 5 edited lines | `diff_cap_hits == 0`, under 50 ms |
 
-| # | Task | Algorithms / data structures | Pts |
-|---|---|---|---|
-| B0 | Skeleton (see above) | n/a | 1 |
-| B1 | `Repo`: `init`, upward discovery of `.mgit`, `-C`, `config` key=value, author resolution (config → env → error) | Path walk | 3 |
-| B2 | `Index`: sorted vector, binary file format with a SHA trailer, `index.lock`, stat cache, racy-clean rule, conflict flag | **Sorted array + binary search** | 5 |
-| B3 | `Scanner` + `IgnoreMatcher` (`*`, `?`, `**`, `!`, anchors, directory-only, directory pruning) | **Memoized DP glob matching**, DFS | 5 |
-| B4 | `add` and `rm [--cached]`; path normalization and rejection rules. **B4a** (weeks 2–3): explicit file paths. **B4b** (after B3): directories, `.`, and deletions of tracked files | Batch sort, then merge into the index | 3 |
-| B5 | `status` (plus `--porcelain`): 3-way merge-join of HEAD / index / worktree | **Merge-join of sorted sequences** | 4 |
-| B6 | `writeTree`: index → nested trees in one pass; `write-tree` command | **Stack-based grouping** | 4 |
-| | **Tests:** index save/load round-trip, corrupt trailer; glob matcher table (40+ patterns); write-tree vs a recursive reference implementation on random path sets; status matrix (every state). **Bench:** `status` on 10k/50k files with 0 and 1% changes. | | **25** |
+### 4.3 Benchmark tool (`bench/mgit_bench`)
 
-### Member C: Refs and history
+- Generates repos with N = 1k, 10k and 50k files (configurable depth and file size) and K commits.
+- Runs every core command, collects wall time and counters, and prints a table plus CSV.
+- Run it at each milestone. Commit the CSV, so performance regressions are visible.
 
-| # | Task | Algorithms / data structures | Pts |
-|---|---|---|---|
-| C0 | Skeleton (see above) | n/a | 1 |
-| C1 | `RefStore` (on top of A's `LockFile`): HEAD (symbolic or detached), CAS `updateRef`, `RefName` validation, case-collision check, `rev-parse` | Compare-and-swap under a lock | 4 |
-| C2 | `commit`: tree from B6, parents (HEAD + `MERGE_HEAD`), generation number, author/timezone, `MGIT_DATE`, "nothing to commit", refusal while conflicted, `HEAD.lock` | DAG node creation | 4 |
-| C3 | `log [-n] [--oneline] [--porcelain]` | **Priority queue + hash set** | 3 |
-| C4 | `branch` create/list/delete (refuses to delete the current branch) | n/a | 2 |
-| C5 | `diffTrees`: recursive merge-join that skips equal subtree hashes. Delivered **by week 4**; also used by D2 | **Recursive merge-join on a Merkle tree** | 3 |
-| C6 | `checkout`: resolve target, safety check, ordered apply (deletes then writes), streaming `readBlobTo`, index update, HEAD last, Windows name checks, detached-HEAD orphan warning | Uses C5 | 6 |
-| C7 | `reset --soft/--mixed/--hard` + `ORIG_HEAD` (reuses the checkout machinery) | n/a | 2 |
-| | **Tests:** ref-name table (30+ names); CAS conflict; lock held and stale lock; log over a hand-built diamond DAG (each commit printed once, in order); diffTrees vs a brute-force flatten-and-compare on random trees; checkout safety matrix and file↔directory swaps; reset modes. **Bench:** `log` over 10k commits; `checkout` between branches differing in 1% of 10k files. | | **25** |
+### 4.4 Build and test
 
-### Member D: Diff and merge
+**Build:** CMake, C++17, `-Wall -Wextra -Wpedantic -Werror` (MSVC: `/W4 /WX`), plus a Debug build with AddressSanitizer and UndefinedBehaviorSanitizer.
 
-| # | Task | Algorithms / data structures | Pts |
-|---|---|---|---|
-| D0 | Skeleton (see above) | n/a | 1 |
-| D1 | `LineInterner` + `Myers`: prefix/suffix trimming, greedy forward pass with `[-d, d]` trace slices, backtracking, `D_cap` | **Myers O(ND) shortest edit path**, hashing | 7 |
-| D2 | `UnifiedFormatter` (hunks, context 3, binary detection) and the `diff` command: worktree↔index, `--cached` index↔HEAD, commit↔commit (uses C5), `--stat` | n/a | 4 |
-| D3 | `mergeBase` (paint-down with a per-commit flag map, active counter and generation heap) + `isAncestor` | **LCA in a DAG, priority queue** | 5 |
-| D4 | `Merge3` (diff3 sync regions and conflict markers; plain text, so it can start in week 4) + `TreeMerge` (the full rules table in section 2.9: file/directory, binary and mode conflicts) | **diff3**, 3-way merge-join | 6 |
-| D5 | `merge` command: up to date, fast-forward (via C6), clean 2-parent commit, conflict state (`MERGE_HEAD`, index flags, exit 2), `--abort` | n/a | 2 |
-| | **Tests:** Myers vs the LCS-DP oracle on 5k random small pairs (the edit-script length must equal N+M−2·LCS, and applying the script must reproduce b); diff3 golden cases; mergeBase vs a brute-force ancestor-set intersection on random DAGs (including criss-cross); the full tree-merge rules table. **Bench:** diff of 20k-line files with 0.1/1/10% edits; merge-base across 10k commits. | | **25** |
+**Unit tests:**
 
-> **Balance note.** D owns the three algorithmically hardest pieces (Myers, LCA and diff3), so D has **fewer tasks, each with more points**. Tree diff, gc and fsck went to C and A, which are their natural owners. The points reflect difficulty, not line count.
+- A roughly 60-line `TEST_CASE`/`CHECK` framework, so there are no dependencies.
+- **Reference checks for the algorithms:**
+  - LCS diff vs brute force on small random inputs;
+  - merge base on random histories: the result must be a common ancestor, and no other common ancestor may be a descendant of it;
+  - write-tree followed by flatten must return the original index.
 
-### Timeline and integration milestones
+**End-to-end tests:** shell scripts run `mgit` commands and compare the output with expected files. Setting `MGIT_DATE` and `MGIT_AUTHOR_*` makes the hashes reproducible.
 
-| Week | A | B | C | D | Milestone (verified by an e2e script) |
-|---|---|---|---|---|---|
-| 1 | A0, A1 (start) | B0, B1 (start) | C0, C1 (start) | D0, D1 (start) | Headers agreed; skeleton builds; `MemoryObjectStore` usable by the end of the week |
-| 2–3 | A1, A2, A3, A6 part 1 (`hash-object`, `cat-file`) | B1, B2, B6, B4a | C1, C2, C3, C5 (start) | D1, D2 formatter | **M1:** `init → add <file> → commit → log` works on disk |
-| 4–5 | A4, A5 | B3, B4b, B5 | C5 (done by week 4), C4, C6 | D2 `diff` command, D3, D4 diff3 part | **M2:** branch / checkout / status / diff / `add .` with ignore rules |
-| 6–7 | A6 part 2 (`fsck`, `gc`) | B hardening (racy-clean smudging, porcelain, path edge cases) | C7, checkout hardening | D4 TreeMerge, D5 | **M3:** merge with conflicts, reset, gc, fsck |
-| 8 | All | All | All | All | Buffer, then edge-case matrix (section 2.11) green, sanitizers clean, bench table recorded |
+### 4.5 Source layout and dependency rule
 
-**Critical path:** A2/A3 (real store), then C5 (tree diff), then C6 (checkout), then D5 (merge, which uses checkout for fast-forward).
+```
+src/
+  main.cpp       cli/        (B)   argument parsing, command dispatch, exit codes
+  util/          (A)               errors, Stats/Timer, fs helpers (replaceFile, RepoLock)
+  object/        (A)               Sha256, ObjectId, Blob/Tree/Commit codecs
+  store/         (A)               ObjectStore, LruCache, Fsck, Gc
+  worktree/      (B)               Repo (init/discovery/config), Index, Scanner, Ignore, WriteTree, Status
+  refs/          (C)               RefStore, branch name rules
+  history/       (C)               Commit, Log, TreeDiff, Checkout, Reset
+  diff/          (D)               LineDiff, UnifiedFormat, DiffCommand
+  merge/         (D)               MergeBase, MergeTrees, MergeCommand
+tests/  bench/
+```
 
-- Until A3 lands, everyone develops against `MemoryObjectStore`.
-- Tree diff and checkout are both owned by C, so the critical path has no hand-off between members.
-- Merge's riskiest part, diff3, is pure text, so D can build and test it in weeks 4–5 without waiting for checkout.
-- Week 1 is deliberately light (headers plus skeleton). A1 and B1 spill into week 2.
+Dependency rule: `util ← object ← store ← {worktree, refs, diff} ← {history, merge} ← cli`. A lower layer never includes a higher one.
 
-**Working rules (programming):**
+### 4.6 Advanced options (kept for the team to decide)
 
-- One feature branch per task ID (for example `A4-huffman`).
-- Every merge to `main` needs one review from the next member in rotation (A→B→C→D→A) and green unit and e2e tests.
-- A module's public header changes only with the agreement of every member who depends on it.
-- No module reads `.mgit/` files outside its own layer. For example, only `RefStore` touches `refs/`.
-- Definition of done for each task:
-  - Code and tests are merged.
-  - Its edge-case rows from section 2.11 have tests.
-  - It builds with no warnings.
-  - ASan/UBSan runs are clean.
+The earlier, more advanced design is kept in full in [ADVANCED_OPTIONS.md](ADVANCED_OPTIONS.md), with its own work split in [TEAM_PLAN_ADVANCED.md](TEAM_PLAN_ADVANCED.md).
 
----
+Each simple choice below can be swapped for its advanced version independently, behind the same interface. Use the benchmark numbers to decide whether an upgrade is worth it.
 
-## Appendix: Why this is the "best scalable" design that is still year-2 friendly
+| Area | Simple (default, this guide) | Advanced option | Where (ADVANCED_OPTIONS.md) | Consider it when… |
+|---|---|---|---|---|
+| Object storage | Uncompressed `header + payload` | Huffman compression per object, codec byte, raw fallback | §2.4, §2.9 | Repo size matters, or you want another DSA component |
+| Object format | Text trees and commits | Binary trees (raw 32-byte hashes, NUL-terminated names) + generation numbers in commits | §2.3 | You want smaller trees and O(1) ancestry rejection |
+| Locking | One repo-wide lock directory | Per-file lock files + compare-and-swap ref updates + platform layer (`CreateFileW` / `O_EXCL`, `MoveFileExW`) | §2.5 | You need finer-grained concurrency |
+| Index | Text file, stat cache, simple racy rule | Binary format with checksum, racy-entry smudging, conflict flags | §2.6 | The index load time shows up in the bench at 50k+ files |
+| Ignore rules | `*`, `?`, trailing `/`, two-pointer matcher | `**`, `!` negation, anchors; memoized DP matcher | §2.7 | You need full gitignore syntax |
+| Status | HEAD flattened into a hash map | 3-way merge-join of sorted sequences | §2.7 | You want lower memory / a single linear pass |
+| Log | Priority queue by date | Priority queue by (date, generation) | §2.8 | You add generation numbers |
+| Merge base | Two BFS passes + hash set | Paint-down LCA with flags and a generation heap; handles criss-cross | §2.8 | Histories get deep or criss-cross |
+| Line diff | LCS DP + trim + cap (4M cells) | Myers O(ND) with O(D²) trace, optional linear-space variant | §2.9 | `diff` is too slow in the bench, or the cap triggers often |
+| Merge | Whole-file conflict markers | diff3 line-level merge, binary and file-mode rules | §2.9 | Whole-file conflicts are too coarse in practice |
+| Checkout safety | Refuse if any tracked change | Refuse only if an *affected* path is dirty | §2.8 | Users find the strict rule annoying |
+| Reset | `--soft`, `--hard` | Adds `--mixed` | §2.8 | Needed |
+| GC | Simple mark-and-sweep, 10-minute grace | Same, plus a configurable grace period, reflog roots and generation checks in fsck | §2.9 | Needed |
 
-- **The asymptotic wins come from structure, not cleverness.** Merkle subtree sharing, a stat cache, generation numbers, lazy heaps and an LRU cache are each simple on their own, but together they make every everyday command scale with *what changed* rather than with *repo size*.
-- **Every hard problem has a textbook answer:**
-  - Myers diff for diffing.
-  - Paint-down LCA for the merge base.
-  - diff3 for merging.
-  - Huffman for compression.
-  - DFS mark-and-sweep for garbage collection.
-  - Memoized DP for glob matching.
-- **What is left out of the core scope** (and why):
-  - Packfiles/delta compression and zlib are too complex for the scope.
-  - Recursive merge for criss-cross histories is rare and complex.
-  - Rename detection is O(n²) similarity.
-  - Multi-threading comes after correctness.
-
-  Some of these are optional stretch items in section 2.1. Each one fits behind an existing interface later, for example a new `IObjectStore` or a new codec byte, without redesigning anything.
+Not planned in either design: packfiles / delta storage, rename detection, multi-threading.

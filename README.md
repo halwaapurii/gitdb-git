@@ -115,4 +115,11 @@ Reads commands line by line from `stdin` (prints an interactive prompt only when
 
 ## Next: C++ rewrite plan
 
-See [TEAM_PLAN.md](TEAM_PLAN.md) for the plain-language team plan and [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) for the technical guide (design, comparison, and the 4-member work split).
+| Document | Purpose |
+|---|---|
+| [TEAM_PLAN.md](TEAM_PLAN.md) | **Default:** per-person build instructions (simple design) |
+| [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) | **Default:** technical guide, comparison, measurement plan |
+| [ADVANCED_OPTIONS.md](ADVANCED_OPTIONS.md) | Secondary: advanced alternatives (Huffman, Myers, paint-down LCA, diff3, ...) |
+| [TEAM_PLAN_ADVANCED.md](TEAM_PLAN_ADVANCED.md) | Secondary: work split for the advanced design |
+
+PDF versions of each are alongside.
