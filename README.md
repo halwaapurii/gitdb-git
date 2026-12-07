@@ -115,4 +115,4 @@ Reads commands line by line from `stdin` (prints an interactive prompt only when
 
 ## Next: C++ rewrite plan
 
-See [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) for the audit of this layer, the design of the new scalable C++ VCS (`mgit`), a side-by-side comparison, and the 4-member work split.
+See [TEAM_PLAN.md](TEAM_PLAN.md) for the plain-language team plan and [CPP_GIT_PLAN.md](CPP_GIT_PLAN.md) for the technical guide (design, comparison, and the 4-member work split).

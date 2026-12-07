@@ -1,7 +1,8 @@
 # mgit: Plan for a Scalable Version-Control System in C++
 
 > Data Structures & Algorithms project for a team of 4. The plan covers a console-only Git-style VCS written in C++17.
-> The reference implementation is the version-control layer of **GitDB** (Java). It has been extracted, unchanged, into the standalone repo `GitDB-Git`.
+> The reference is the version-control layer of **GitDB** (Java). It is used only for comparison; mgit is a new design.
+> The plain-language team plan is in [TEAM_PLAN.md](TEAM_PLAN.md).
 > This document has four parts:
 >
 > 1. How GitDB's git works, with an audit.
@@ -26,77 +27,88 @@
 
 ## Part 1: How GitDB's git works (reference audit)
 
-GitDB is a Java 17 "version-controlled database". Its VCS layer has two parts:
+GitDB's version-control layer is a small Java 17 implementation of Git's core ideas.
 
-- `com.gitdb.core`: `Blob`, `Tree`, `Commit`, `GitDBObject`, `Hashing`, `ObjectStore`.
-- The branch/HEAD/commit/checkout/log/diff/rollback logic in `db/Database.java`, which is mixed in with table logic.
+- **What it versions:** a **working set**, an in-memory sorted map from string **keys** to **blob hashes**.
+- Every value you store becomes a blob.
+- A commit snapshots the whole working set.
 
-The standalone extraction in `GitDB-Git` keeps the six core files byte-for-byte. It lifts the VCS methods of `Database` into `vcs/Repository.java`, versioning a generic key→blob-hash working set instead of tables. `put` writes the value as a Blob immediately, just as `Table.persist` does.
+It is driven from a line-based console:
 
-### 1.1 Object model (`core/`)
+```
+put <key> <value>   get <key>   rm <key>   ls   status
+commit -m "<msg>"   branch <name>   branches   checkout <name>
+log   diff <branchA> <branchB>   rollback <commit-hash>   help   exit
+```
+
+It serves only as a reference. Its good ideas are kept, and its weaknesses (section 1.6) drive the design of mgit.
+
+### 1.1 Object model
 
 | Object | Fields | Serialized form (Java `DataOutputStream`) |
 |---|---|---|
-| `Blob` | `byte[] data` | `writeUTF("blob")`, `writeInt(len)`, raw bytes |
-| `Tree` | `Map<String,String> entries` (key → blob hash), **flat** | `writeUTF("tree")`, `writeInt(n)`, then for each entry in sorted key order: `writeUTF(key)`, `writeUTF(hash)` |
-| `Commit` | `treeHash, parentHash?, author, Instant timestamp, message` | `writeUTF("commit")`, tree, `writeBoolean(hasParent)`, [parent], author, epoch seconds (`long`), nanos (`int`), message |
+| Blob | the value's bytes | `writeUTF("blob")`, `writeInt(len)`, raw bytes |
+| Tree | map of key → blob hash, **flat** | `writeUTF("tree")`, `writeInt(n)`, then for each entry in sorted key order: `writeUTF(key)`, `writeUTF(hash)` |
+| Commit | tree hash, optional single parent, author, timestamp, message | `writeUTF("commit")`, tree, `writeBoolean(hasParent)`, [parent], author, epoch seconds (`long`), nanos (`int`), message |
 
 - **Hash.** The id is the SHA-1 of the whole serialized byte array, type tag included, as 40 lowercase hex characters. The id is never stored inside the object. Same content always gives the same id.
-- **Sealed hierarchy.** `GitDBObject permits Blob, Tree, Commit`.
-- **Tree key shape.** Keys look like `<schema>/<table>/<recordId>`, plus marker keys `schema/:schema/:meta` and `schema/table/:table`. Every record of every table sits in one flat map.
+- **Closed hierarchy.** There are exactly three object types.
+- **Flat tree.** Every key of the working set sits in one tree. There are no sub-trees.
+- **Timestamps.** A commit records the time down to nanoseconds, and that time is part of its hash. A commit whose tree equals HEAD's tree is refused with "Nothing to commit".
 
-### 1.2 Object store (`core/ObjectStore.java`)
+### 1.2 Object store
 
 ```
 .gitdb/objects/ab/cdef0123…   (2-hex fan-out directory + 38-hex file name, uncompressed)
 ```
 
-- **Write.** Hash the object. If the file already exists, return (deduplication). Otherwise `Files.write(CREATE_NEW)`. There is no temp file, rename or fsync.
-- **Read.** Read the whole file, deserialize by type tag, **re-hash and compare** (an integrity check, which is good), and return `Optional.empty()` if the file is missing.
+- **Write.** Hash the object. If the file already exists, return without checking its content (deduplication). Otherwise create the file and write it directly. There is no temp file, rename or fsync.
+- **Read.** Read the whole file, deserialize by type tag, **re-hash and compare** (an integrity check, which is good), and report "not found" if the file is missing.
 - There is no cache and no compression.
 
-### 1.3 Refs and HEAD (`Database.java`)
+### 1.3 Refs and HEAD
 
-- `branches: Map<String,String>` maps a branch name to a commit hash. `null` means the branch has no commits yet. The default branch is `main`.
+- Branches are a map from branch name to commit hash. An empty value means the branch has no commits yet. The default branch is `main`.
 - Each ref is stored in `.gitdb/refs/heads/<name>`, which holds 40 hex characters, or is empty for an unborn branch.
-- `.gitdb/HEAD` holds `ref: <branch>` or `commit: <hash>`. In memory the fields are `headBranch` and `headHash`, and exactly one of them is non-null.
-- Refs are written with `Files.writeString`, which truncates the file and then writes it. The in-memory map is updated *before* the disk write.
+- `.gitdb/HEAD` holds `ref: <branch>` or `commit: <hash>`. In memory exactly one is set: either the current branch or a detached commit.
+- Ref and HEAD files are truncated and rewritten in place. The in-memory map is updated *before* the file is written.
 
 ### 1.4 Life of a GitDB commit
 
 ```
-INSERT/UPDATE ─► Table.persist() writes the record Blob immediately (even if never committed)
-COMMIT -m ─►  snapshotEntries():  writes schema-marker blob + one table-def blob per table,
-              copies every record's blob hash ──► flat Map<key, hash>  (O(total records))
-          ─►  compare with HEAD's tree map ── equal? ─► "Nothing to commit"
-          ─►  store.write(new Tree(flat))     (one tree holding ALL entries)
-          ─►  store.write(new Commit(tree, parent = HEAD commit, author, now, msg))
-          ─►  advanceHead(): branches.put(...) then write refs/heads/<branch>
+put <key> <value> ─► the value is written as a Blob immediately (even if never committed)
+                     working set: key → blob hash;  dirty flag := true
+commit -m "msg"  ─►  copy the whole working set into one flat Tree        (O(total keys))
+                 ─►  equal to HEAD's tree?  ─► "Nothing to commit"
+                 ─►  write the Tree, then Commit(tree, parent = HEAD commit, author, now, msg)
+                 ─►  move the branch in memory, then write refs/heads/<branch>
+                 ─►  dirty flag := false
 ```
+
+The working set is never saved on its own. Uncommitted values are lost when the program exits, and their blobs stay behind as orphans.
 
 ### 1.5 The other operations
 
 | Op | How GitDB does it | Cost |
 |---|---|---|
-| `CHECKOUT <branch>` | Branch names only, no hash checkout. **Blocked** when there are uncommitted changes. Writes HEAD *before* reloading all tables from the commit tree. | O(total records) |
-| `LOG` | First-parent linked-list walk from HEAD. The formatter also diffs every commit against its parent. | O(L) reads plus O(L × tree size) for the diffs |
-| `DIFF a b` | Two branch tips only. Takes the union of keys and compares blob hashes record by record. No line-level diff. | O(N), with an O(T²) table-key rebuild |
-| `ROLLBACK <hash>` | Writes a **new** commit with the target's tree and the current head as parent, so history is preserved. **Silently discards uncommitted changes.** | O(N) |
-| Merge / staging / GC / locking | **Absent.** Commits have a single parent and there is no index. Detached HEAD is effectively unreachable through the API. | n/a |
+| `checkout <branch>` | Branch names only, no hash checkout. **Blocked** while the dirty flag is set. Writes HEAD *before* rebuilding the working set from the target tree. | O(total keys) |
+| `log` | First-parent walk from HEAD, newest first. For every entry, the console also diffs the commit against its parent. | O(L) reads plus O(L × tree size) for the diffs |
+| `diff a b` | Two branch tips only, never the working set. Takes the union of keys, compares blob hashes, and lists added / removed / modified keys. No line-level diff. | O(N) |
+| `rollback <hash>` | Accepts any commit hash. Writes a **new** commit with that commit's tree and the current head as parent, so history is preserved. The author is always `gitdb`. **Silently discards uncommitted changes**, and rebuilds the working set *before* the new commit is written. | O(N) |
+| Merge / staging / GC / locking | **Absent.** Commits have a single parent and there is no index. Detached HEAD can only be reached by hand-editing the HEAD file. | n/a |
 
 ### 1.6 Audit findings: weaknesses the new design must fix
 
-1. **Flat tree.** Every commit rewrites a tree containing *every* entry, so storage per commit is O(N), not O(changed). With 10k entries of about 100 B, that is about 1 MB of tree data per commit, or about 1 GB after 1,000 commits.
+1. **Flat tree.** Every commit rewrites a tree containing *every* key, so storage per commit is O(N), not O(changed). With 10k keys of about 100 B, that is about 1 MB of tree data per commit, or about 1 GB after 1,000 commits.
 2. **Non-atomic writes.** A crash during an object write leaves a truncated file. Dedup then *skips* rewriting it forever, and only the read-side hash check catches the damage. A crash during a ref write leaves an empty ref, which loads as "no commits" with no error.
-3. **Memory/disk divergence.** Maps are mutated before files are written. HEAD is written before the state reload. Rollback reloads state before writing its commit.
+3. **Memory/disk divergence.** The branch map changes before the ref file is written. Checkout writes HEAD before rebuilding the working set. Rollback rebuilds the working set before writing its commit. A failure in between leaves memory and disk disagreeing.
 4. **`writeUTF` 64 KB limit.** Keys, author and message over 64 KB throw at commit time.
-5. **No concurrency control.** Two processes on one `.gitdb` lose updates. In a same-content object race, the losing writer throws `IllegalStateException("Failed to write <hash>")`, caused by `FileAlreadyExistsException`, even though the content is identical.
-6. **Weak ref-name validation.** Only blank names and `/ | : , \n` are rejected, so `..`, `*` and `a\b` are accepted. On Windows `a\b` creates a subdirectory, and the next load then fails. `Dev` and `dev` collide on case-insensitive filesystems.
+5. **No concurrency control.** Two processes on one `.gitdb` lose updates. In a same-content object race, the losing writer fails with an `IllegalStateException`, caused by `FileAlreadyExistsException`, even though the content is identical.
+6. **Weak ref-name validation.** Only blank names and `/ | : , \n` are rejected, so `..`, `*` and `a\b` are accepted. On Windows `a\b` creates a subdirectory, and the next start-up then fails. `Dev` and `dev` collide on case-insensitive filesystems.
 7. **No merge, no multi-parent commits, no LCA.** The history graph is a chain, not a DAG.
-8. **No compression, no cache, no GC.** Orphan blobs from uncommitted edits accumulate forever.
-9. **Hash-format inconsistency.** `validateHash` accepts uppercase hex, but `Hashing` emits lowercase, so an uppercase id fails the integrity check.
-10. **Ghost-schema bug on checkout** (database-side, noted for completeness). An empty-tree commit is routed to the legacy loader, which never clears schemas.
-11. **Stuck dirty flag.** Any insert or delete sets `dirty = true` (`Table.java:88,136`). If you insert and then delete the same row, the state equals HEAD again, so `commit` throws "Nothing to commit" (`Database.java:130`) *before* `markClean()` (`:137`). `CHECKOUT` then stays blocked until a rollback. The smoke test of the standalone extraction reproduced this (`put x`, `rm x`, `checkout` is blocked). mgit avoids the problem by computing "dirty" from content (stat + hash compare against the index), never from a sticky flag.
+8. **No compression, no cache, no GC.** Orphan blobs from uncommitted values accumulate forever.
+9. **Hash-format inconsistency.** Hash validation accepts uppercase hex, but the hasher emits lowercase. On Windows an uppercase id finds the file and then fails the integrity check. On case-sensitive filesystems it reports "not found".
+10. **Stuck dirty flag.** Every `put` and `rm` sets a sticky dirty flag. If you `put` a key and then `rm` it, the working set equals HEAD again, so `commit` refuses with "Nothing to commit". It refuses *before* clearing the flag, so `checkout` stays blocked until a real change is committed or a rollback is run. mgit avoids this by computing "dirty" from content (stat + hash compare against the index), never from a sticky flag.
 
 > **Good ideas to keep:** content addressing, the 2-char fan-out, deterministic sorted serialization, verify-on-read, the type tag inside the hashed bytes, and the rule that exceptions never cross the command boundary.
 
@@ -394,7 +406,7 @@ Decoding uses canonical `firstCode[len]` / `count[len]` tables (33 entries each)
 | Need | Chosen | Rejected | Reason |
 |---|---|---|---|
 | Object id | `std::array<uint8_t,32>` value type | `std::string` holding 64 hex chars | Half the memory, no heap allocation, fast `memcmp` compare. Its `std::hash` simply returns the first 8 bytes, because SHA output is already uniformly random. |
-| Object lookup on disk | 2-hex fan-out directories | One flat directory; SQLite | Keeps directories small. SQLite is a dependency and hides the algorithm. |
+| Object lookup on disk | 2-hex fan-out directories | One flat directory; a third-party storage library | Keeps directories small. A library would be a dependency and would hide the algorithm. |
 | Visited set (log, gc, LCA) | `std::unordered_set<ObjectId>` | `std::set` | O(1) average instead of O(log n). Order is not needed. |
 | Commit ordering | `std::priority_queue` (binary heap) | Sorting all commits | Lazy: `log -n 10` touches about 10 commits, not the whole history. |
 | Object cache | LRU = `std::list` + `unordered_map<id, list::iterator>` | Unbounded map; FIFO | O(1) get/put, bounded memory, and it keeps the hot commits and trees. |
@@ -453,7 +465,7 @@ Notation: n = tracked files, u = untracked (not ignored) files, c = changed file
 ### 2.13 Error handling and the CLI contract
 
 - Internal layers throw typed exceptions derived from `mgit::Error`: `UserError`, `NotARepo`, `NotFound`, `CorruptObject`, `LockHeld` and `MergeConflict`.
-- **One catch boundary in `main()`** maps them to stderr messages and exit codes, the same "exceptions never escape the command boundary" rule as GitDB's `QueryExecutor`.
+- **One catch boundary in `main()`** maps them to stderr messages and exit codes, the same "exceptions never escape the command boundary" rule that GitDB's console loop follows.
 - **Exit codes:**
   - `0`: success.
   - `1`: user or validation error, including `NotFound` and `LockHeld`.
@@ -485,9 +497,9 @@ mgit/
     main.cpp              entry point and the single error boundary
     cli/                  Command registry, ArgParser, per-command handlers   (B)
     util/                 Error types, Platform (exclusive create, atomic replace, u8path), LockFile, Endian, Clock/Env   (A)
-    core/                 Sha256, ObjectId, ObjectType, Blob/Tree/Commit codecs   (A)
+    model/                Sha256, ObjectId, ObjectType, Blob/Tree/Commit codecs   (A)
     store/                IObjectStore, FileObjectStore, MemoryObjectStore, Huffman, LruCache, Gc, Fsck   (A)
-    worktree/             Repository (discovery/init/config), Index, Scanner, IgnoreMatcher, WriteTree, Status   (B)
+    worktree/             Repo (discovery/init/config), Index, Scanner, IgnoreMatcher, WriteTree, Status   (B)
     refs/                 RefStore, RefName (validation), Head   (C)
     history/              CommitBuilder, Log, TreeDiff, Checkout, Reset   (C)
     diff/                 LineInterner, Myers, UnifiedFormatter, DiffCommand   (D)
@@ -500,7 +512,7 @@ mgit/
   bench/mgit_bench.cpp    synthetic repo generator plus timings
 ```
 
-**Dependency rule.** `util ← core ← store ← {worktree, refs, diff} ← {history, merge} ← cli ← main`. A lower layer never includes a higher one. This is the C++ equivalent of GitDB's rule that `core` must not import `db`.
+**Dependency rule.** `util ← model ← store ← {worktree, refs, diff} ← {history, merge} ← cli ← main`. A lower layer never includes a higher one. GitDB follows the same rule: its object layer depends on nothing above it.
 
 ---
 
@@ -508,7 +520,7 @@ mgit/
 
 | Aspect | GitDB (Java) | mgit (C++) | Why it matters |
 |---|---|---|---|
-| What is versioned | DB tables/records (keys `schema/table/id`) | Files in a working directory | A general-purpose VCS. |
+| What is versioned | An in-memory key → value working set, lost on exit unless committed | Files in a working directory | Works on real projects. |
 | Hash | SHA-1, 40 hex | SHA-256, 64 hex, stored as 32 raw bytes | SHA-1 has had practical collisions since 2017. Implementing SHA-256 is about the same effort. |
 | Serialization | Java `writeUTF` (64 KB string limit) | Length header plus NUL-safe binary trees and text commits | No size limits, language-neutral. |
 | Tree | **Flat**, one tree holding all entries | **Nested Merkle trees** | Storage per commit O(N) → O(c·d). Identical subtrees are skipped everywhere. |
@@ -528,7 +540,7 @@ mgit/
 | Merge | Not supported | LCA paint-down plus 3-way tree merge plus diff3 conflict markers | Branching becomes useful. |
 | GC | None (orphan blobs grow forever) | Mark-and-sweep with a grace period | Bounded storage. |
 | Concurrency | None | `index.lock` and ref locks | Safe with multiple processes or agents. |
-| Interface | SQL-like REPL / GUI | Git-style CLI with `--porcelain` and exit codes | Made for terminals and AI agents. |
+| Interface | Line-based console REPL (`put`, `commit`, …), errors printed as text | Git-style CLI with `--porcelain` and exit codes | Made for terminals, scripts and AI agents. |
 
 ---
 
@@ -550,7 +562,7 @@ Write all the **public headers** listed in section 2.14 together, with signature
 **Contract sketch** (to be finalized in Sprint 0):
 
 ```cpp
-// core/object_id.hpp (A)
+// model/object_id.hpp (A)
 struct ObjectId { std::array<std::uint8_t,32> bytes{}; static ObjectId fromHex(std::string_view); std::string hex() const; };
 // store/object_store.hpp (A)
 class IObjectStore { public: virtual ~IObjectStore() = default;
@@ -561,7 +573,7 @@ class IObjectStore { public: virtual ~IObjectStore() = default;
   virtual bool contains(const ObjectId&) const = 0;
   virtual ObjectId resolvePrefix(std::string_view hex) const = 0; };
 // worktree/index.hpp (B)
-class Index { public: static Index load(const Repository&); void save(const Repository&) const;
+class Index { public: static Index load(const Repo&); void save(const Repo&) const;
   const IndexEntry* find(std::string_view path) const; void upsert(IndexEntry); bool remove(std::string_view);
   const std::vector<IndexEntry>& entries() const; };
 ObjectId writeTree(const Index&, IObjectStore&);
@@ -576,7 +588,7 @@ std::vector<Edit> myersDiff(const std::vector<int>& a, const std::vector<int>& b
 std::optional<ObjectId> mergeBase(const IObjectStore&, ObjectId a, ObjectId b);
 ```
 
-### Member A: Object database (storage and hashing)
+### Member A: Storage and hashing (object store)
 
 | # | Task | Algorithms / data structures | Pts |
 |---|---|---|---|
@@ -594,7 +606,7 @@ std::optional<ObjectId> mergeBase(const IObjectStore&, ObjectId a, ObjectId b);
 | # | Task | Algorithms / data structures | Pts |
 |---|---|---|---|
 | B0 | Skeleton (see above) | n/a | 1 |
-| B1 | `Repository`: `init`, upward discovery of `.mgit`, `-C`, `config` key=value, author resolution (config → env → error) | Path walk | 3 |
+| B1 | `Repo`: `init`, upward discovery of `.mgit`, `-C`, `config` key=value, author resolution (config → env → error) | Path walk | 3 |
 | B2 | `Index`: sorted vector, binary file format with a SHA trailer, `index.lock`, stat cache, racy-clean rule, conflict flag | **Sorted array + binary search** | 5 |
 | B3 | `Scanner` + `IgnoreMatcher` (`*`, `?`, `**`, `!`, anchors, directory-only, directory pruning) | **Memoized DP glob matching**, DFS | 5 |
 | B4 | `add` and `rm [--cached]`; path normalization and rejection rules. **B4a** (weeks 2–3): explicit file paths. **B4b** (after B3): directories, `.`, and deletions of tracked files | Batch sort, then merge into the index | 3 |
